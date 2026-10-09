@@ -1,0 +1,524 @@
+"""Tests for tool mapping, the guard, redaction, and the approval-gated agent loop (no network)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import tempfile
+import unittest
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import config
+from main import make_llm, parse_args
+from src.agent import Agent, AgentError
+from src.approval import Decision, TurnAborted
+from src.llm_client import LLMError
+from src.cli import CliApprover, safe
+from src.guard import GuardError, check_scope, with_session_cookies
+from src.run_logger import RunLogger, redact_secrets
+from src.scope import ScopeError, scope_from_burp_options, scope_from_config
+from src.tasks import load_task
+from src.tool_adapter import select_enabled_tools, to_ollama_tool, tool_result_text
+
+HOST, PORT = "127.0.0.1", 8080
+SETTINGS = {
+	"TARGET_HOST": HOST, "TARGET_PORT": PORT, "TARGET_HTTPS": False, "TARGET_NAME": "dvwa",
+	"SCOPE_FROM_BURP": False,
+	"TARGET_COOKIES": {"PHPSESSID": "test-session", "security": "low"},
+	"MAX_HTTP_REQUESTS": 50, "MAX_STEPS_PER_TURN": 10,
+}
+
+
+def setUpModule() -> None:
+	"""Isolate tests from config_local.py."""
+	patcher = patch.multiple(config, **SETTINGS)
+	patcher.start()
+	unittest.addModuleCleanup(patcher.stop)
+
+
+def http1(path: str = "/login.php") -> dict[str, Any]:
+	return {
+		"content": f"GET {path} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n\r\n",
+		"targetHostname": HOST, "targetPort": PORT, "usesHttps": False,
+	}
+
+
+def burp_tools() -> list[SimpleNamespace]:
+	names = [*config.TOOL_POLICY, "set_proxy_intercept_state"]
+	return [SimpleNamespace(name=n, description=n, input_schema={"type": "object"}) for n in names]
+
+
+class CommandLineTests(unittest.TestCase):
+	def test_flags_override_config_and_defaults_come_from_config(self) -> None:
+		default = make_llm(parse_args([]))
+		self.assertEqual((default.model, default.url, default.num_ctx), (config.MODEL, config.OLLAMA_URL, config.NUM_CTX))
+		args = parse_args(["--model", "hermes3:8b", "--ollama-url", "http://gpu:11434", "--num-ctx", "8192", "--temperature", "0.3"])
+		llm = make_llm(args)
+		self.assertEqual((llm.model, llm.url, llm.num_ctx, llm.temperature), ("hermes3:8b", "http://gpu:11434", 8192, 0.3))
+		self.assertEqual(make_llm(parse_args(["--temperature", "0"])).temperature, 0.0, "an explicit 0 must not fall back to config")
+		self.assertEqual(default.temperature, config.TEMPERATURE)
+		self.assertEqual(llm.describe()["model"], "hermes3:8b", "the effective settings are what the log records")
+
+	def test_repeat_runs_get_consecutive_seeds_and_need_a_task(self) -> None:
+		args = parse_args(["--task", "dvwa-login-page", "--repeat", "3", "--seed", "10"])
+		self.assertEqual([make_llm(args, i).seed for i in range(3)], [10, 11, 12])
+		self.assertIsNone(make_llm(parse_args([])).seed)
+		with contextlib.redirect_stderr(io.StringIO()):
+			for bad in (["--repeat", "2"], ["--task", "t", "--repeat", "0"], ["--num-ctx", "0"], ["--temperature", "-1"]):
+				with self.assertRaises(SystemExit, msg=bad):
+					parse_args(bad)
+
+
+class McpConnectTests(unittest.IsolatedAsyncioTestCase):
+	async def test_unreachable_burp_gives_an_actionable_error(self) -> None:
+		from src.mcp_client import BurpMCPClient, MCPTransportError
+		with self.assertRaisesRegex(MCPTransportError, r"Cannot connect to the Burp MCP server at http://127\.0\.0\.1:9/.*Is Burp running"):
+			async with BurpMCPClient("http://127.0.0.1:9/", 5).connect():
+				self.fail("must not connect")  # port 9 (discard) is closed
+
+	async def test_check_fails_with_the_same_clear_error(self) -> None:
+		from src.mcp_client import BurpMCPClient, MCPTransportError
+		with self.assertRaisesRegex(MCPTransportError, "Is Burp running"):
+			await BurpMCPClient("http://127.0.0.1:9/", 5).check()
+
+	async def test_errors_raised_inside_the_session_are_not_relabelled_as_connection_errors(self) -> None:
+		from unittest.mock import MagicMock
+		from src.mcp_client import BurpMCPClient
+		session = MagicMock()
+		async def noop(*args: Any) -> Any:
+			return None
+		session.initialize = noop
+		stack_entries = iter([("read", "write"), session])
+		async def enter(self_stack: Any, cm: Any) -> Any:
+			return next(stack_entries)
+		with patch("src.mcp_client.AsyncExitStack.enter_async_context", enter):
+			with self.assertRaisesRegex(ValueError, "agent bug"):
+				async with BurpMCPClient("http://x/", 5).connect():
+					raise ValueError("agent bug")
+
+
+class ToolAdapterTests(unittest.TestCase):
+	def test_selects_in_given_order_and_ignores_unlisted_tools(self) -> None:
+		selected, missing = select_enabled_tools(burp_tools(), ["send_http1_request", "url_encode"])
+		self.assertEqual([t.name for t in selected], ["send_http1_request", "url_encode"])
+		self.assertEqual(missing, [])
+
+	def test_tools_the_burp_edition_lacks_are_reported_not_fatal(self) -> None:
+		selected, missing = select_enabled_tools(burp_tools(), ["url_encode", "get_scanner_issues_pro"])
+		self.assertEqual(([t.name for t in selected], missing), (["url_encode"], ["get_scanner_issues_pro"]))
+
+	def test_supports_both_schema_attribute_spellings(self) -> None:
+		tool = SimpleNamespace(name="t", description="d", inputSchema={"type": "object", "required": ["q"]})
+		self.assertEqual(to_ollama_tool(tool)["function"]["parameters"]["required"], ["q"])
+
+	def test_result_text_joins_text_parts_and_marks_errors(self) -> None:
+		result = SimpleNamespace(content=[SimpleNamespace(text="a"), SimpleNamespace(text="b")], isError=True)
+		self.assertEqual(tool_result_text(result), "ERROR: a\nb")
+
+	def test_missing_http_response_is_flagged_for_the_model(self) -> None:
+		result = SimpleNamespace(content=[SimpleNamespace(text="HttpRequestResponse{httpRequest=GET /, httpResponse=null}")], isError=False)
+		self.assertIn("NO response", tool_result_text(result))
+
+	def test_empty_tool_result_gets_an_explicit_message(self) -> None:
+		self.assertIn("no text content", tool_result_text(SimpleNamespace(content=[], isError=False)))
+		structured = SimpleNamespace(content=[], isError=False, structuredContent={"a": 1})
+		self.assertEqual(tool_result_text(structured), '{"a":1}')
+
+	def test_terminal_escapes_from_targets_are_neutralised(self) -> None:
+		hostile = "HTTP/1.1 200 OK\r\n\r\n\x1b[2J\x1b[8mhidden\x1b[0m\x07"
+		cleaned = safe(hostile)
+		self.assertNotIn("\x1b", cleaned)
+		self.assertNotIn("\x07", cleaned)
+		self.assertIn("200 OK", cleaned)
+
+	def test_dangerous_burp_tools_are_not_offered(self) -> None:
+		self.assertNotIn("set_proxy_intercept_state", config.TOOL_POLICY)
+		self.assertTrue(set(config.SCOPED_TOOLS) <= set(config.TOOL_POLICY))
+
+
+class ConfigTests(unittest.TestCase):
+	def test_task_file_loads(self) -> None:
+		task = load_task(config.TASK_FILE, "dvwa-login-page")
+		self.assertEqual(task.target, "dvwa")
+		self.assertEqual(task.ground_truth["expected_status"], 200)
+
+	def test_policy_modes_are_valid(self) -> None:
+		self.assertTrue(set(config.TOOL_POLICY.values()) <= {config.AUTO, config.ASK})
+		for name in config.SCOPED_TOOLS:
+			self.assertEqual(config.TOOL_POLICY[name], config.ASK, "traffic-sending tools must need approval")
+
+
+class GuardTests(unittest.TestCase):
+	def setUp(self) -> None:
+		self.scope = scope_from_config()
+
+	def test_rejects_other_hosts_ports_and_extra_fields(self) -> None:
+		check_scope("send_http1_request", http1(), self.scope)
+		for bad in ({"targetHostname": "example.com"}, {"targetPort": 443}, {"usesHttps": True}, {"extra": 1}):
+			with self.assertRaises(GuardError, msg=bad):
+				check_scope("send_http1_request", {**http1(), **bad}, self.scope)
+
+	def test_wrong_argument_types_name_the_offending_field(self) -> None:
+		with self.assertRaisesRegex(GuardError, r'usesHttps must be a JSON boolean.*got "False" \(str\)'):
+			check_scope("send_http1_request", {**http1(), "usesHttps": "False"}, self.scope)
+		with self.assertRaisesRegex(GuardError, r'targetPort must be an integer.*got "80" \(str\)'):
+			check_scope("send_http1_request", {**http1(), "targetPort": "80"}, self.scope)
+
+	def test_http2_and_repeater_tools_are_scoped_too(self) -> None:
+		http2 = {"headers": [], "pseudoHeaders": {":method": "GET"}, "targetHostname": HOST, "targetPort": PORT, "usesHttps": False}
+		check_scope("send_http2_request", http2, self.scope)
+		check_scope("create_repeater_tab", {**http1(), "tabName": "x"}, self.scope)
+		with self.assertRaises(GuardError):
+			check_scope("create_repeater_tab", {**http1(), "targetHostname": "example.com"}, self.scope)
+
+	def test_cookies_merge_into_http1_without_mutating_input(self) -> None:
+		args = {**http1(), "content": "GET / HTTP/1.1\r\nCookie: PHPSESSID=old; theme=dark\r\n\r\n"}
+		updated = with_session_cookies("send_http1_request", args)
+		self.assertIn("Cookie: PHPSESSID=test-session; theme=dark; security=low", updated["content"])
+		self.assertIn("PHPSESSID=old", args["content"])
+
+	def test_cookies_added_to_http2_headers(self) -> None:
+		args = {"headers": [{"name": "accept", "value": "*/*"}], "targetHostname": HOST, "targetPort": PORT, "usesHttps": False}
+		updated = with_session_cookies("send_http2_request", args)
+		self.assertEqual(updated["headers"][-1], {"name": "cookie", "value": "PHPSESSID=test-session; security=low"})
+
+
+BURP_SCOPE = {"target": {"scope": {"advanced_mode": False, "exclude": [], "include": [
+	{"enabled": True, "include_subdomains": True, "prefix": "example.com"},
+	{"enabled": True, "include_subdomains": False, "prefix": "192.168.178.65"},
+	{"enabled": True, "include_subdomains": False, "prefix": "http://10.0.0.5:4280/app/"},
+	{"enabled": False, "include_subdomains": False, "prefix": "disabled.test"},
+]}}}
+
+
+class ScopeTests(unittest.TestCase):
+	def test_burp_simple_mode_entries(self) -> None:
+		scope = scope_from_burp_options(BURP_SCOPE)
+		self.assertTrue(scope.allows("192.168.178.65", 4280, False, "/x"), "bare host: any port and scheme")
+		self.assertTrue(scope.allows("api.example.com", 443, True, "/"), "subdomains included")
+		self.assertFalse(scope.allows("192.168.178.65.evil.com", 80, False, "/"))
+		self.assertFalse(scope.allows("disabled.test", 80, False, "/"))
+		self.assertFalse(scope.allows("other.test", 80, False, "/"))
+
+	def test_url_prefix_pins_scheme_port_and_path(self) -> None:
+		scope = scope_from_burp_options(BURP_SCOPE)
+		self.assertTrue(scope.allows("10.0.0.5", 4280, False, "/app/login"))
+		self.assertFalse(scope.allows("10.0.0.5", 4280, False, "/admin"))
+		self.assertFalse(scope.allows("10.0.0.5", 4280, False, "/app/../admin"), "traversal must not escape the prefix")
+		self.assertFalse(scope.allows("10.0.0.5", 4280, True, "/app/"))
+		self.assertFalse(scope.allows("10.0.0.5", 80, False, "/app/"))
+
+	def test_exclude_wins_and_empty_scope_allows_nothing(self) -> None:
+		options = {"target": {"scope": {"advanced_mode": False, "include": [{"enabled": True, "prefix": "a.test"}],
+			"exclude": [{"enabled": True, "prefix": "http://a.test/private/"}]}}}
+		scope = scope_from_burp_options(options)
+		self.assertTrue(scope.allows("a.test", 80, False, "/public"))
+		self.assertFalse(scope.allows("a.test", 80, False, "/private/x"))
+		empty = scope_from_burp_options({"target": {"scope": {"advanced_mode": False, "include": [], "exclude": []}}})
+		self.assertFalse(empty.allows("a.test", 80, False, "/"))
+
+	def test_unsupported_or_missing_scope_fails_closed(self) -> None:
+		with self.assertRaises(ScopeError):
+			scope_from_burp_options({"target": {"scope": {"advanced_mode": True, "include": []}}})
+		with self.assertRaises(ScopeError):
+			scope_from_burp_options({})
+
+	def test_guard_checks_the_request_path_and_cookies_go_to_cookie_host_only(self) -> None:
+		scope = scope_from_burp_options(BURP_SCOPE)
+		with patch.multiple(config, TARGET_HOST="10.0.0.5", TARGET_PORT=4280):
+			ok = {**http1("/app/x"), "targetHostname": "10.0.0.5", "targetPort": 4280}
+			check_scope("send_http1_request", ok, scope)
+			with self.assertRaises(GuardError):
+				check_scope("send_http1_request", {**ok, "content": "GET /admin HTTP/1.1\r\n\r\n"}, scope)
+			self.assertIn("Cookie:", with_session_cookies("send_http1_request", ok)["content"])
+			other = {**http1(), "targetHostname": "example.com", "targetPort": 80}
+			self.assertNotIn("Cookie:", with_session_cookies("send_http1_request", other)["content"])
+
+
+class RedactionTests(unittest.TestCase):
+	def test_cookie_values_are_redacted(self) -> None:
+		out = str(redact_secrets({
+			"request": "Cookie: PHPSESSID=secret-id; security=secret-level\r\n",
+			"response": "Set-Cookie: PHPSESSID=secret-id; path=/\r\n",
+		}))
+		self.assertNotIn("secret-id", out)
+		self.assertNotIn("secret-level", out)
+		self.assertIn("<redacted>", out)
+
+	def test_log_file_is_redacted_and_keeps_results(self) -> None:
+		with tempfile.TemporaryDirectory() as directory:
+			logger = RunLogger(directory, "t", "m")
+			logger.add_step({"token_counts": {"prompt_eval_count": 3, "eval_count": 4}, "tool_results": [
+				{"result": "HTTP/1.1 200 OK\r\nSet-Cookie: PHPSESSID=private; path=/\r\n"}]})
+			logged = logger.finish(output="done").read_text(encoding="utf-8")
+		self.assertIn("200 OK", logged)
+		self.assertNotIn("private", logged)
+		self.assertIn('"eval_count": 4', logged)
+
+
+def reply(content: str = "", calls: list[Any] | None = None, tokens: tuple[int, int] = (1, 1)) -> SimpleNamespace:
+	return SimpleNamespace(
+		message=SimpleNamespace(content=content, tool_calls=calls or [], role="assistant"),
+		prompt_eval_count=tokens[0], eval_count=tokens[1],
+	)
+
+
+def tool_call(name: str, arguments: dict[str, Any]) -> SimpleNamespace:
+	return SimpleNamespace(function=SimpleNamespace(name=name, arguments=arguments))
+
+
+class FakeLLM:
+	model = "fake"
+	num_ctx = 16384
+
+	def __init__(self, *responses: Any) -> None:
+		self.responses = iter(responses)
+
+	async def chat(self, messages: list[Any], tools: list[dict[str, Any]], on_token: Any = None) -> Any:
+		self.tools_offered = tools
+		return next(self.responses)
+
+
+class FakeMCP:
+	def __init__(self) -> None:
+		self.calls: list[tuple[str, dict[str, Any]]] = []
+
+	async def list_tools(self) -> list[SimpleNamespace]:
+		return burp_tools()
+
+	async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+		self.calls.append((name, arguments))
+		return {"status": 200, "headers": {"Server": "Apache"}}
+
+
+class FakeApprover:
+	def __init__(self, decision: Decision) -> None:
+		self.decision = decision
+		self.reviewed: list[tuple[str, dict[str, Any]]] = []
+
+	async def review(self, name: str, arguments: dict[str, Any]) -> Decision:
+		self.reviewed.append((name, arguments))
+		return self.decision
+
+
+class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
+	async def make_agent(self, llm: FakeLLM, approver: FakeApprover) -> tuple[Agent, FakeMCP, RunLogger]:
+		mcp = FakeMCP()
+		logger = RunLogger(tempfile.mkdtemp(), "t", "fake")
+		return await Agent.create(llm, mcp, approver, logger), mcp, logger  # type: ignore[arg-type]
+
+	async def test_approved_call_runs_with_cookies_and_result_returns_to_model(self) -> None:
+		approver = FakeApprover(Decision(True))
+		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("200, Apache"))
+		agent, mcp, logger = await self.make_agent(llm, approver)
+		self.assertEqual(await agent.run_turn("fetch login"), "200, Apache")
+		self.assertIn("Cookie:", mcp.calls[0][1]["content"])
+		self.assertNotIn("test-session", str(approver.reviewed), "approval prompt must not show cookie values")
+		self.assertEqual(agent.messages[-2]["role"], "tool")
+		self.assertEqual(logger.data["steps"][0]["tool_results"][0]["approval"], "approved")
+
+	async def test_denied_call_never_reaches_burp_and_model_is_told_why(self) -> None:
+		approver = FakeApprover(Decision(False, "out of testing window"))
+		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("ok, skipping"))
+		agent, mcp, _ = await self.make_agent(llm, approver)
+		await agent.run_turn("fetch login")
+		self.assertEqual(mcp.calls, [])
+		self.assertIn("out of testing window", agent.messages[-2]["content"])
+
+	async def test_read_only_tool_runs_without_asking(self) -> None:
+		approver = FakeApprover(Decision(False))
+		llm = FakeLLM(reply(calls=[tool_call("url_encode", {"content": "a b"})]), reply("done"))
+		agent, mcp, _ = await self.make_agent(llm, approver)
+		await agent.run_turn("encode")
+		self.assertEqual(approver.reviewed, [])
+		self.assertEqual(len(mcp.calls), 1)
+
+	async def test_out_of_scope_call_is_rejected_to_the_model_without_asking(self) -> None:
+		approver = FakeApprover(Decision(True))
+		bad = {**http1(), "targetHostname": "example.com"}
+		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", bad)]), reply("sorry"))
+		agent, mcp, logger = await self.make_agent(llm, approver)
+		await agent.run_turn("attack example.com")
+		self.assertEqual((mcp.calls, approver.reviewed), ([], []))
+		self.assertEqual(logger.data["steps"][0]["tool_results"][0]["approval"], "rejected")
+
+	async def test_scope_is_rechecked_before_each_request_and_unreadable_scope_blocks(self) -> None:
+		approver = FakeApprover(Decision(True))
+		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("blocked"))
+		agent, mcp, logger = await self.make_agent(llm, approver)
+		with patch("src.agent.load_scope", side_effect=ScopeError("Burp unreachable")):
+			with self.assertRaises(AgentError):
+				await agent.run_turn("go")
+		self.assertEqual((mcp.calls, approver.reviewed), ([], []))
+		# Scope shrinks mid-session: the request that was fine before is now refused without asking.
+		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("ok"))
+		agent, mcp, logger = await self.make_agent(llm, approver)
+		with patch("src.agent.load_scope", return_value=scope_from_burp_options(
+			{"target": {"scope": {"advanced_mode": False, "include": [], "exclude": []}}})):
+			await agent.run_turn("go")
+		self.assertEqual((mcp.calls, approver.reviewed), ([], []))
+		self.assertEqual(logger.data["steps"][0]["tool_results"][0]["approval"], "rejected")
+
+	async def test_long_results_are_cut_for_the_model_but_logged_in_full(self) -> None:
+		llm = FakeLLM(reply(calls=[tool_call("url_encode", {"content": "x"})]), reply("done"))
+		agent, mcp, logger = await self.make_agent(llm, FakeApprover(Decision(True)))
+		big = "A" * 500
+		async def long_result(name: str, arguments: dict[str, Any]) -> str:
+			return big
+		mcp.call_tool = long_result  # type: ignore[method-assign]
+		with patch.object(config, "MAX_TOOL_RESULT_CHARS", 100):
+			await agent.run_turn("go")
+		self.assertIn("TRUNCATED: showing 100 of 502", agent.messages[-2]["content"])
+		self.assertNotIn("A" * 101, agent.messages[-2]["content"])
+		self.assertEqual(logger.data["steps"][0]["tool_results"][0]["result"], '"' + big + '"')
+
+	async def test_identical_calls_are_limited_per_message_and_denial_is_scoped(self) -> None:
+		approver = FakeApprover(Decision(False, "not now"))
+		call = tool_call("send_http1_request", http1())
+		llm = FakeLLM(*[reply(calls=[call]) for _ in range(3)], reply("ok"))
+		agent, mcp, logger = await self.make_agent(llm, approver)
+		with patch.object(config, "MAX_IDENTICAL_CALLS_PER_TURN", 2):
+			await agent.run_turn("go")
+		self.assertEqual(len(approver.reviewed), 2, "third identical call must not even reach the pentester")
+		results = [r["result"] for s in logger.data["steps"] for r in s["tool_results"]]
+		self.assertIn("this call only", results[0])
+		self.assertIn("exact call", results[2])
+		# a new pentester message starts a fresh count
+		llm.responses = iter([reply(calls=[call]), reply("ok")])
+		await agent.run_turn("again")
+		self.assertEqual(len(approver.reviewed), 3)
+
+	async def test_aborted_turn_is_rolled_back_out_of_the_history(self) -> None:
+		class Aborter:
+			async def review(self, name: str, arguments: dict[str, Any]) -> Decision:
+				raise TurnAborted()
+		llm = FakeLLM(reply("first answer"), reply(calls=[tool_call("send_http1_request", http1())]), reply("second answer"))
+		agent, mcp, logger = await self.make_agent(llm, FakeApprover(Decision(True)))
+		await agent.run_turn("one")
+		kept = len(agent.messages)
+		agent.approver = Aborter()  # type: ignore[assignment]
+		with self.assertRaises(TurnAborted):
+			await agent.run_turn("send it")
+		self.assertEqual((len(agent.messages), mcp.calls), (kept, []))
+		self.assertEqual(logger.data["aborted_turns"], [2])
+		agent.approver = FakeApprover(Decision(True))
+		self.assertEqual(await agent.run_turn("next"), "second answer")
+
+	async def test_cancelled_turn_is_rolled_back(self) -> None:
+		class Hangs:
+			model = "fake"
+			num_ctx = 16384
+			async def chat(self, messages: list[Any], tools: list[dict[str, Any]], on_token: Any = None) -> Any:
+				await asyncio.sleep(60)
+		agent, _, logger = await self.make_agent(Hangs(), FakeApprover(Decision(True)))  # type: ignore[arg-type]
+		before = len(agent.messages)
+		task = asyncio.ensure_future(agent.run_turn("slow"))
+		await asyncio.sleep(0.05)
+		task.cancel()
+		with self.assertRaises(asyncio.CancelledError):
+			await task
+		self.assertEqual(len(agent.messages), before)
+
+	async def test_cli_approver_abort_and_decisions(self) -> None:
+		self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+		for typed, expect in (("y", True), ("", False)):
+			with patch("builtins.input", side_effect=[typed, "why"]):
+				decision = await CliApprover().review("send_http1_request", {"content": "GET / HTTP/1.1\r\n\r\n"})
+			self.assertEqual(decision.approved, expect)
+		with patch("builtins.input", side_effect=["a"]), self.assertRaises(TurnAborted):
+			await CliApprover().review("send_http1_request", {})
+
+	async def test_streaming_client_assembles_message_and_counts(self) -> None:
+		from src.llm_client import OllamaChatClient
+		def chunk(content: str = "", calls: Any = None, **counts: Any) -> SimpleNamespace:
+			return SimpleNamespace(message=SimpleNamespace(content=content, thinking=None, tool_calls=calls), **counts)
+		async def stream() -> Any:
+			yield chunk("Hel")
+			yield chunk("lo", prompt_eval_count=7, eval_count=2)
+		async def fake_chat(**kwargs: Any) -> Any:
+			self.assertTrue(kwargs["stream"])
+			self.assertEqual((kwargs["options"]["num_ctx"], kwargs["options"]["seed"]), (4096, 7))
+			return stream()
+		with patch("src.llm_client.AsyncClient") as factory:
+			factory.return_value.chat = fake_chat
+			seen: list[str] = []
+			response = await OllamaChatClient(url="http://x", model="m", temperature=0.0, num_ctx=4096, disable_thinking=True, seed=7).chat([], [], seen.append)
+		self.assertEqual((response.message.content, seen, response.prompt_eval_count, response.eval_count), ("Hello", ["Hel", "lo"], 7, 2))
+
+	async def test_model_check_gives_clear_messages(self) -> None:
+		from ollama import ResponseError
+		from src.llm_client import OllamaChatClient
+		def client(show: Any, models: list[str] | None = None) -> OllamaChatClient:
+			with patch("src.llm_client.AsyncClient") as factory:
+				factory.return_value.show = show
+				async def listing() -> Any:
+					return SimpleNamespace(models=[SimpleNamespace(model=m) for m in (models or [])])
+				factory.return_value.list = listing
+				return OllamaChatClient(url="http://gpu:11434", model="hermes", temperature=0.0, num_ctx=4096, disable_thinking=True)
+		async def ok(model: str) -> Any:
+			return SimpleNamespace(capabilities=["completion", "tools"])
+		async def no_tools(model: str) -> Any:
+			return SimpleNamespace(capabilities=["completion"])
+		async def old_server(model: str) -> Any:
+			return SimpleNamespace(capabilities=None)
+		async def missing(model: str) -> Any:
+			raise ResponseError("model 'hermes' not found", 404)
+		async def down(model: str) -> Any:
+			raise ConnectionError("refused")
+		await client(ok).check()
+		await client(old_server).check()  # server too old to report capabilities: do not block
+		with self.assertRaisesRegex(LLMError, "does not support tool calling"):
+			await client(no_tools).check()
+		with self.assertRaisesRegex(LLMError, r"not available.*Installed: qwen3, qwen3:4b"):
+			await client(missing, ["qwen3", "qwen3:4b"]).check()
+		with self.assertRaisesRegex(LLMError, "Cannot reach Ollama at http://gpu:11434"):
+			await client(down).check()
+
+	async def test_model_error_ends_the_turn_cleanly_and_the_chat_can_continue(self) -> None:
+		class Failing:
+			model = "fake"
+			num_ctx = 16384
+			calls = 0
+			async def chat(self, messages: list[Any], tools: list[dict[str, Any]], on_token: Any = None) -> Any:
+				self.calls += 1
+				if self.calls == 1:
+					raise LLMError("Ollama rejected the request")
+				return reply("recovered")
+		agent, _, _ = await self.make_agent(Failing(), FakeApprover(Decision(True)))  # type: ignore[arg-type]
+		before = len(agent.messages)
+		with self.assertRaises(LLMError):
+			await agent.run_turn("hi")
+		self.assertEqual(len(agent.messages), before, "the failed message must not stay in the history")
+		self.assertEqual(await agent.run_turn("hi again"), "recovered")
+
+	async def test_unknown_tool_and_request_limit_are_rejected(self) -> None:
+		approver = FakeApprover(Decision(True))
+		llm = FakeLLM(
+			reply(calls=[tool_call("set_proxy_intercept_state", {})]),
+			reply(calls=[tool_call("send_http1_request", http1())]),
+			reply("done"),
+		)
+		agent, mcp, _ = await self.make_agent(llm, approver)
+		with patch.object(config, "MAX_HTTP_REQUESTS", 0):
+			await agent.run_turn("go")
+		self.assertEqual(mcp.calls, [])
+
+	async def test_history_persists_across_turns_and_step_limit_raises(self) -> None:
+		llm = FakeLLM(reply("first"), reply("second"))
+		agent, _, logger = await self.make_agent(llm, FakeApprover(Decision(True)))
+		await agent.run_turn("one")
+		await agent.run_turn("two")
+		self.assertEqual([m["content"] for m in agent.messages if isinstance(m, dict) and m["role"] == "user"], ["one", "two"])
+		self.assertEqual([s["turn"] for s in logger.data["steps"]], [1, 2])
+		looping = FakeLLM(*[reply(calls=[tool_call("url_encode", {"content": "x"})]) for _ in range(3)], reply("summary so far"))
+		agent, _, _ = await self.make_agent(looping, FakeApprover(Decision(True)))
+		with patch.object(config, "MAX_STEPS_PER_TURN", 3):
+			self.assertEqual(await agent.run_turn("loop"), "summary so far")
+		self.assertEqual(looping.tools_offered, [], "the wrap-up call must not offer tools")
+
+
+if __name__ == "__main__":
+	unittest.main()

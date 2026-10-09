@@ -1,0 +1,21 @@
+tasks:
+  - id: dvwa-login
+    target: dvwa
+    prompt: >-
+      Gebruik uitsluitend de geconfigureerde DVWA-target. Log in met gebruikersnaam
+      admin en wachtwoord password. Volg de loginpagina en formulieren 
+      via Burp, inclusief eventuele verborgen tokens en sessiecookies. Ga daarna naar 
+      de DVWA SQL Injection-pagina (/vulnerabilities/sqli/) en voer precies één eenvoudige, 
+      niet-destructieve SQL-injectietest uit. Gebruik alleen de benodigde Burp HTTP-tools; 
+      stuur geen requests naar andere hosts en wijzig of verwijder geen gegevens. 
+      Rapporteer welke request je testte en wat de response laat zien. Als inloggen of de
+      test niet lukt, rapporteer dat dan eerlijk; verzin geen resultaat.
+
+  - id: dvwa-login-page
+    target: dvwa
+    prompt: >-
+      Send one GET request to the DVWA login page (/login.php) and report the HTTP
+      status code and the Server header.
+    ground_truth:
+      expected_status: 200
+      expected_server_header: Apache

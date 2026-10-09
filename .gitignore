@@ -13,3 +13,4 @@ logs/
 
 .vscode/
 .idea/
+config_local.py
