@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import asdict
 
 import config
 from src import cli
@@ -57,7 +58,7 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 	logger = RunLogger(config.LOG_DIR, task.id if task else "chat", llm.model)
 	logger.add_metadata({"llm": llm.describe(), "run_index": run_index})
 	if task:
-		logger.add_metadata({"prompt": task.prompt, "ground_truth": task.ground_truth})
+		logger.add_metadata({"prompt": task.prompt, "task": asdict(task)})
 	approver: Approver = AutoApprover() if args.auto_approve else cli.CliApprover()
 	output = error = None
 	code = 0
@@ -81,8 +82,6 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 async def async_main(args: argparse.Namespace) -> int:
 	"""Run the chat, or the task args.repeat times; stop early when interrupted."""
 	task = load_task(config.TASK_FILE, args.task) if args.task else None
-	if task and task.target != config.TARGET_NAME:
-		raise SystemExit(f"Task target {task.target!r} does not match configured target {config.TARGET_NAME!r}")
 	try:
 		await BurpMCPClient(config.BURP_MCP_URL, config.BURP_SSE_READ_TIMEOUT).check()
 		await make_llm(args).check()

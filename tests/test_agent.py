@@ -25,7 +25,7 @@ from src.tool_adapter import select_enabled_tools, to_ollama_tool, tool_result_t
 
 HOST, PORT = "127.0.0.1", 8080
 SETTINGS = {
-	"TARGET_HOST": HOST, "TARGET_PORT": PORT, "TARGET_HTTPS": False, "TARGET_NAME": "dvwa",
+	"TARGET_HOST": HOST, "TARGET_PORT": PORT, "TARGET_HTTPS": False,
 	"SCOPE_FROM_BURP": False,
 	"TARGET_COOKIES": {"PHPSESSID": "test-session", "security": "low"},
 	"MAX_HTTP_REQUESTS": 50, "MAX_STEPS_PER_TURN": 10,
@@ -142,8 +142,7 @@ class ToolAdapterTests(unittest.TestCase):
 class ConfigTests(unittest.TestCase):
 	def test_task_file_loads(self) -> None:
 		task = load_task(config.TASK_FILE, "dvwa-login-page")
-		self.assertEqual(task.target, "dvwa")
-		self.assertEqual(task.ground_truth["expected_status"], 200)
+		self.assertEqual(task.ground_truth.must_contain, ("200", "Apache"))
 
 	def test_policy_modes_are_valid(self) -> None:
 		self.assertTrue(set(config.TOOL_POLICY.values()) <= {config.AUTO, config.ASK})

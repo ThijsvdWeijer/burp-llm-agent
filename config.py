@@ -26,8 +26,7 @@ BURP_SSE_READ_TIMEOUT = 3600  # seconds the SSE stream may stay idle
 # True: the allowed hosts/paths are Burp's own target scope (read at session start; simple mode only).
 # False: only TARGET_HOST:TARGET_PORT below is allowed.
 SCOPE_FROM_BURP = True
-# Used for batch tasks and as the host that receives TARGET_COOKIES (and only that host).
-TARGET_NAME = "dvwa"  # must match `target` in tasks/tasks.yaml
+# The host that receives TARGET_COOKIES (and only that host); also the whole scope when SCOPE_FROM_BURP is False.
 TARGET_HOST = "192.168.178.65"
 TARGET_PORT = 4280
 TARGET_HTTPS = False

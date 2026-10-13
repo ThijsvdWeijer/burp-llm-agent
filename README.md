@@ -48,6 +48,36 @@ Switching to another model (for example on the RTX 4090 machine) is a one-line c
 `auto` runs immediately (read-only), `ask` waits for your `y/N`. Tools not listed do not exist
 for the model.
 
+## Tasks
+
+Tasks live in `tasks/tasks.yaml` (the file is `TASK_FILE` in `config.py`) and are loaded and validated by
+`src/tasks.py`. Validation covers the whole file, reports every problem at once, and names the task id and field,
+for example `Task 'a', field 'prompt': is required`. Run one with `python main.py --task <id>`.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `id` | text | yes | unique; names the run log |
+| `complexity` | text | yes | `L1` / `L2` / `L3` (placeholders, `KNOWN_LEVELS` in `src/tasks.py`; an unknown value only warns) |
+| `prompt` | text | yes | the instruction sent to the model |
+| `title` | text | no | short readable name |
+| `target` | `{host, port, https}` | no | replaces the config target; absent = use the config target |
+| `tools` | list of tool names | no | per-task tool subset; absent = the global `TOOL_POLICY` |
+| `skill` | path | no | markdown skill file, relative to the project root; must exist |
+| `setup` | mapping | no | hook for the runner, e.g. `{dvwa_security: low, needs_login: true}` |
+| `follow_ups` | list of texts | no | hook for multi-turn tasks |
+| `ground_truth` | mapping | no | **scoring hook**, see below |
+
+`ground_truth` fields (all optional): `vulnerability` (e.g. `sqli`, `none`), `expected_outcome` (text),
+`must_contain`, `must_not_contain`, `expected_tools` (lists), `notes`.
+**These are validated and stored, but not yet read by any scoring.** Tool names in `tools` and `expected_tools` must
+exist in `TOOL_POLICY`, and `expected_tools` must be offered by the task's own `tools`.
+
+**Not applied yet:** `target`, `tools`, `skill`, `setup` and `follow_ups` are validated and logged with the run
+but the agent does not use them yet (the loop still runs single-turn, with the global tool policy).
+
+Tip: quote any text that contains a colon (`"Step 1: log in"`), otherwise YAML reads it as a mapping.
+A complete example using every field is `tests/fixtures/example_tasks.yaml` (a fixture, not part of the real task set).
+
 ## Layout
 
 | File | Role |
@@ -61,7 +91,7 @@ for the model.
 | `src/cli.py` | Terminal I/O: approval prompt, chat loop, history |
 | `src/tool_adapter.py` | MCP tool schemas/results ⇄ Ollama format |
 | `src/run_logger.py` | JSON session log with cookie redaction |
-| `src/tasks.py`, `tasks/tasks.yaml` | Benchmark tasks as data, with optional ground truth |
+| `src/tasks.py`, `tasks/tasks.yaml` | Task schema, loader and validator; the task set as data |
 
 Calls outside the configured target, with extra fields, or over the request limit are never
 shown to the pentester or sent to Burp; the model is told why and can correct itself.
@@ -75,4 +105,4 @@ final output. Cookie values are redacted.
 
 ## Tests
 
-`python -m unittest tests.test_agent`
+`python -m unittest discover tests` (or `pytest`, if installed)

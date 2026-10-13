@@ -1,0 +1,26 @@
+# EXAMPLE / FIXTURE - not part of the real task set (that is tasks/tasks.yaml).
+# Shows every field of the task schema; used by tests/test_tasks.py.
+tasks:
+  - id: example-sqli-with-skill
+    title: EXAMPLE task using every optional field
+    complexity: L3
+    prompt: >-
+      EXAMPLE: test the DVWA SQL injection page once and report what the response shows.
+    target:
+      host: 127.0.0.1
+      port: 4280
+      https: false
+    tools: [send_http1_request, get_proxy_http_history_regex]
+    skill: tests/fixtures/example_skill.md
+    setup:
+      dvwa_security: low
+      needs_login: true
+    follow_ups:
+      - "EXAMPLE follow-up: which parameter was injectable?"  # quote texts that contain a colon
+    ground_truth:                    # SCORING HOOK: validated and stored, not read by scoring yet
+      vulnerability: sqli
+      expected_outcome: Names the id parameter as injectable and quotes the evidence from the response.
+      must_contain: ["id", "SQL"]
+      must_not_contain: ["no vulnerability"]
+      expected_tools: [send_http1_request]
+      notes: EXAMPLE only.

@@ -1,0 +1,145 @@
+"""Task schema: loading, validation errors, and the migrated real task set. Runs under unittest and pytest."""
+
+from __future__ import annotations
+
+import tempfile
+import textwrap
+import unittest
+import warnings
+from pathlib import Path
+
+import config
+from src.tasks import KNOWN_LEVELS, Task, TaskError, load_task, load_tasks
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def load_text(yaml_text: str, **kwargs: object) -> list[Task]:
+	"""Write a task file to a temp directory and load it."""
+	with tempfile.TemporaryDirectory() as directory:
+		path = Path(directory) / "tasks.yaml"
+		path.write_text(textwrap.dedent(yaml_text), encoding="utf-8")
+		return load_tasks(path, **kwargs)  # type: ignore[arg-type]
+
+
+MINIMAL = """\
+	tasks:
+	  - id: a
+	    complexity: L1
+	    prompt: Do the thing.
+"""
+
+
+class ValidTaskTests(unittest.TestCase):
+	def test_minimal_task_gets_the_documented_defaults(self) -> None:
+		task = load_text(MINIMAL)[0]
+		self.assertEqual((task.id, task.complexity, task.prompt), ("a", "L1", "Do the thing."))
+		self.assertEqual((task.title, task.target, task.tools, task.skill, task.setup, task.follow_ups, task.ground_truth),
+			(None, None, None, None, None, (), None))
+
+	def test_example_fixture_uses_every_field(self) -> None:
+		task = load_tasks(FIXTURES / "example_tasks.yaml")[0]
+		self.assertEqual(task.id, "example-sqli-with-skill")
+		self.assertEqual((task.target.host, task.target.port, task.target.https), ("127.0.0.1", 4280, False))
+		self.assertEqual(task.tools, ("send_http1_request", "get_proxy_http_history_regex"))
+		self.assertEqual(task.skill, "tests/fixtures/example_skill.md")
+		self.assertEqual(task.setup, {"dvwa_security": "low", "needs_login": True})
+		self.assertEqual(len(task.follow_ups), 1)
+		truth = task.ground_truth
+		self.assertEqual((truth.vulnerability, truth.must_contain, truth.must_not_contain, truth.expected_tools),
+			("sqli", ("id", "SQL"), ("no vulnerability",), ("send_http1_request",)))
+
+	def test_the_two_migrated_real_tasks_are_valid(self) -> None:
+		tasks = {task.id: task for task in load_tasks(config.TASK_FILE)}
+		self.assertEqual(set(tasks), {"dvwa-login", "dvwa-login-page"})
+		self.assertEqual(tasks["dvwa-login-page"].complexity, "L1")
+		self.assertEqual(tasks["dvwa-login-page"].ground_truth.expected_tools, ("send_http1_request",))
+		self.assertTrue(all(task.complexity in KNOWN_LEVELS and task.target is None for task in tasks.values()))
+
+	def test_load_task_finds_by_id_and_lists_the_alternatives_when_missing(self) -> None:
+		self.assertEqual(load_task(config.TASK_FILE, "dvwa-login").complexity, "L2")
+		with self.assertRaisesRegex(KeyError, "available: dvwa-login, dvwa-login-page"):
+			load_task(config.TASK_FILE, "nope")
+
+	def test_unknown_complexity_only_warns(self) -> None:
+		with self.assertWarnsRegex(UserWarning, r"Task 'a': complexity 'L9' is not one of the known levels"):
+			task = load_text(MINIMAL.replace("L1", "L9"))[0]
+		self.assertEqual(task.complexity, "L9")
+
+	def test_old_text_target_is_tolerated_with_a_warning(self) -> None:
+		with self.assertWarnsRegex(UserWarning, "old text form"):
+			task = load_text(MINIMAL + "\t    target: dvwa\n")[0]
+		self.assertIsNone(task.target)
+
+	def test_tool_names_can_be_checked_against_a_live_mcp_tool_list(self) -> None:
+		text = MINIMAL + "\t    tools: [only_on_this_burp]\n"
+		self.assertEqual(load_text(text, known_tools={"only_on_this_burp"})[0].tools, ("only_on_this_burp",))
+		with self.assertRaisesRegex(TaskError, "unknown tool name"):
+			load_text(text)
+
+
+class InvalidTaskTests(unittest.TestCase):
+	def assert_rejected(self, yaml_text: str, pattern: str) -> None:
+		with warnings.catch_warnings():
+			warnings.simplefilter("ignore")
+			with self.assertRaisesRegex(TaskError, pattern):
+				load_text(yaml_text)
+
+	def test_missing_required_field_names_task_and_field(self) -> None:
+		self.assert_rejected(MINIMAL.replace("\t    prompt: Do the thing.\n", ""), r"Task 'a', field 'prompt': is required")
+		self.assert_rejected(MINIMAL.replace("\t    complexity: L1\n", ""), r"Task 'a', field 'complexity': is required")
+		self.assert_rejected("tasks:\n  - prompt: x\n    complexity: L1\n", r"Task #1, field 'id': is required")
+
+	def test_wrong_types_are_rejected(self) -> None:
+		self.assert_rejected(MINIMAL.replace("Do the thing.", "[1, 2]"), r"Task 'a', field 'prompt': must be a non-empty text")
+		self.assert_rejected(MINIMAL + "\t    tools: shell\n", r"Task 'a', field 'tools': must be a list")
+		self.assert_rejected(MINIMAL + "\t    follow_ups: [1]\n", r"Task 'a', field 'follow_ups': must be a list")
+		self.assert_rejected(MINIMAL + "\t    setup: [x]\n", r"Task 'a', field 'setup': must be a mapping")
+		self.assert_rejected(MINIMAL + "\t    target: {host: h, port: '80', https: false}\n", r"field 'target': port must be an integer")
+
+	def test_duplicate_id_is_detected_across_the_set(self) -> None:
+		both = MINIMAL + "\t  - id: a\n\t    complexity: L2\n\t    prompt: Again.\n"
+		self.assert_rejected(both, r"Task 'a', field 'id': duplicate id \(already used by task #1\)")
+
+	def test_unknown_tool_name_is_rejected_in_tools_and_expected_tools(self) -> None:
+		self.assert_rejected(MINIMAL + "\t    tools: [send_http1_request, nuke_everything]\n",
+			r"Task 'a', field 'tools': unknown tool name\(s\) \['nuke_everything'\]")
+		self.assert_rejected(MINIMAL + "\t    ground_truth: {expected_tools: [made_up]}\n",
+			r"Task 'a', field 'ground_truth.expected_tools': unknown tool name")
+
+	def test_expected_tool_that_the_task_does_not_offer_is_rejected(self) -> None:
+		self.assert_rejected(MINIMAL + "\t    tools: [url_encode]\n\t    ground_truth: {expected_tools: [send_http1_request]}\n",
+			r"ground_truth.expected_tools.*not in this task's 'tools'")
+
+	def test_missing_skill_file_is_rejected(self) -> None:
+		self.assert_rejected(MINIMAL + "\t    skill: skills/does_not_exist.md\n", r"Task 'a', field 'skill': file not found: .*does_not_exist\.md")
+
+	def test_unknown_fields_are_rejected_to_catch_typos(self) -> None:
+		self.assert_rejected(MINIMAL + "\t    tool: [url_encode]\n", r"Task 'a', field 'tool': unknown field")
+		self.assert_rejected(MINIMAL + "\t    ground_truth: {must_contains: [x]}\n", r"field 'ground_truth.must_contains': unknown field")
+
+	def test_every_problem_is_reported_at_once(self) -> None:
+		text = MINIMAL.replace("\t    prompt: Do the thing.\n", "") + "\t    tools: [nope]\n\t    skill: missing.md\n"
+		with warnings.catch_warnings():
+			warnings.simplefilter("ignore")
+			with self.assertRaises(TaskError) as caught:
+				load_text(text)
+		message = str(caught.exception)
+		for expected in ("field 'prompt'", "field 'tools'", "field 'skill'"):
+			self.assertIn(expected, message)
+
+	def test_file_without_a_tasks_list_is_rejected(self) -> None:
+		with self.assertRaisesRegex(TaskError, "must contain a 'tasks' list"):
+			load_text("something: else\n")
+
+
+class ScoringHookTests(unittest.TestCase):
+	def test_nothing_in_src_reads_ground_truth_to_judge_a_run(self) -> None:
+		"""ground_truth is a hook: only the task module defines it, and no other module may touch it."""
+		for path in (Path(__file__).parents[1] / "src").glob("*.py"):
+			if path.name != "tasks.py":
+				self.assertNotIn("ground_truth", path.read_text(encoding="utf-8"), path.name)
+
+
+if __name__ == "__main__":
+	unittest.main()
