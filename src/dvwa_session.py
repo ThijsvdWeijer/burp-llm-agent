@@ -12,6 +12,7 @@ import re
 from typing import Any
 from urllib.parse import urlencode
 
+from src.allowlist import assert_allowed
 from src.tool_adapter import tool_result_text
 
 
@@ -82,7 +83,13 @@ async def login(
 	Two real requests, in order: GET the login page for its user_token and initial PHPSESSID,
 	then POST the credentials and that token with the same PHPSESSID. DVWA does not rotate the
 	session id on login, so the POST's PHPSESSID is used if it sends one, else the GET's.
+
+	Checked against config.ALLOWED_HOSTS (src/allowlist.py) before anything is sent: both
+	requests share this one (host, port), so one check covers both. Unlike the agent loop, a
+	failure here is not caught and turned into a tool error; it is a configuration mistake (the
+	login target is not on the allowlist) and must stop the run, not silently skip the login.
 	"""
+	assert_allowed(host, port)
 	get_result = tool_result_text(await mcp.call_tool("send_http1_request", _get_request(host, port, https, login_path)))
 	get_response = _http_response(get_result)
 	token = parse_user_token(get_response)

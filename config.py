@@ -113,3 +113,15 @@ try:
 	from config_local import *  # noqa: F401,F403
 except ImportError:
 	pass
+
+# ──────────────────────────── Egress allowlist (src/allowlist.py) ────────────────────────────
+# Our own hard block, independent of and authoritative over Burp's scope: neither the model nor
+# our own DVWA-login code can reach a host that is not listed here, no matter what else is
+# configured. Entries are "host" (any port) or "host:port" (that port only), matched literally
+# and case-insensitively; no DNS resolution. Set explicitly in config_local.py to allow more than
+# just the configured target. Computed here (after local overrides) and only if not already set,
+# so a missing config_local.py defaults to the target alone, never to "allow everything".
+try:
+	ALLOWED_HOSTS
+except NameError:
+	ALLOWED_HOSTS = [f"{TARGET_HOST}:{TARGET_PORT}"]

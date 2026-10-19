@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 import config
+from src.allowlist import AllowlistError, assert_allowed
 from src.approval import Approver, TurnAborted
 from src.guard import GuardError, check_scope
 from src.llm_client import LLMError, OllamaChatClient
@@ -160,8 +161,13 @@ class Agent:
 		try:
 			if name in config.SCOPED_TOOLS:
 				await self._refresh_scope()  # fresh scope immediately before every request
-			check_scope(name, arguments, self.scope)
-		except (GuardError, ScopeError) as error:
+			check_scope(name, arguments, self.scope)  # also validates targetHostname/targetPort's types
+			if name in config.SCOPED_TOOLS:
+				# Our own hard egress block (src/allowlist.py): independent of and authoritative
+				# over Burp's scope just checked above, so this still applies even if that scope
+				# is wide open.
+				assert_allowed(arguments["targetHostname"], arguments["targetPort"])
+		except (GuardError, ScopeError, AllowlistError) as error:
 			return self._reply(step, name, "rejected", f"ERROR: {error}", started)
 		key = name + json.dumps(arguments, sort_keys=True)
 		self._call_counts[key] = self._call_counts.get(key, 0) + 1

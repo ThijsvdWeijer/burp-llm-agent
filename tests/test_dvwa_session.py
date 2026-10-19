@@ -5,13 +5,23 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
+import config
+from src.allowlist import AllowlistError
 from src.dvwa_session import DvwaAuthError, establish_session, login, parse_cookie, parse_user_token
 from src.tasks import Task
 
 HOST, PORT, HTTPS = "127.0.0.1", 4280, False
 LOGIN_PATH = "/login.php"
 USERNAME, PASSWORD = "admin", "password"
+
+
+def setUpModule() -> None:
+	"""Isolate from the real config_local.py: the login target must be on the allowlist."""
+	patcher = patch.object(config, "ALLOWED_HOSTS", [f"{HOST}:{PORT}"])
+	patcher.start()
+	unittest.addModuleCleanup(patcher.stop)
 
 LOGIN_FORM_HTML = """\
 <form action="login.php" method="POST">
@@ -94,6 +104,16 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
 			self.assertIn(field, post_args["content"], post_args["content"])
 		self.assertEqual((post_args["targetHostname"], post_args["targetPort"], post_args["usesHttps"]), (HOST, PORT, HTTPS))
 
+	async def test_login_target_not_on_the_allowlist_stops_the_run_and_sends_nothing(self) -> None:
+		"""A misconfigured login target is a config mistake: it must raise, not be caught and
+		skipped, and nothing may reach the (would-be) wrong host first."""
+		mcp = FakeMcp(get_response_blob(), post_response_blob())
+		with patch.object(config, "ALLOWED_HOSTS", ["some-other-host.test:4280"]):
+			with self.assertRaisesRegex(AllowlistError, r"127\.0\.0\.1:4280 is not on the allowed-hosts list"):
+				await login(mcp, host=HOST, port=PORT, https=HTTPS, login_path=LOGIN_PATH,
+					username=USERNAME, password=PASSWORD, security="low")
+		self.assertEqual(mcp.calls, [], "no request may be sent when the login target is not allowed")
+
 	async def test_post_carries_the_gets_initial_session_cookie(self) -> None:
 		mcp = FakeMcp(get_response_blob(cookie="PHPSESSID=initial111"), post_response_blob())
 		await login(mcp, host=HOST, port=PORT, https=HTTPS, login_path=LOGIN_PATH,
@@ -165,6 +185,16 @@ class EstablishSessionTests(unittest.IsolatedAsyncioTestCase):
 		)
 		self.assertEqual(cookies["security"], "high")
 		self.assertEqual(len(mcp.calls), 2, "needs_login true must perform the real login, not use the fallback")
+
+	async def test_establish_session_also_stops_the_run_for_a_disallowed_login_target(self) -> None:
+		mcp = FakeMcp(get_response_blob(), post_response_blob())
+		with patch.object(config, "ALLOWED_HOSTS", ["some-other-host.test"]):
+			with self.assertRaises(AllowlistError):
+				await establish_session(
+					mcp, task_with_setup({"needs_login": True, "dvwa_security": "low"}), host=HOST, port=PORT, https=HTTPS,
+					login_path=LOGIN_PATH, username=USERNAME, password=PASSWORD, fallback_cookies={},
+				)
+		self.assertEqual(mcp.calls, [])
 
 
 if __name__ == "__main__":

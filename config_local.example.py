@@ -13,3 +13,8 @@ TARGET_COOKIES = {
 # DVWA_LOGIN_PATH = "/login.php"
 # DVWA_USERNAME = "admin"
 # DVWA_PASSWORD = "password"
+
+# Optional: by default ALLOWED_HOSTS is just TARGET_HOST:TARGET_PORT above (set automatically,
+# after this file is loaded). Only set it explicitly if more than the one target must be
+# reachable, e.g. a second host used by one task's setup:
+# ALLOWED_HOSTS = ["127.0.0.1:4280", "127.0.0.1:4281", "internal-scanner.example"]

@@ -50,6 +50,22 @@ Switching to another model (for example on the RTX 4090 machine) is a one-line c
 `auto` runs immediately (read-only), `ask` waits for your `y/N`. Tools not listed do not exist
 for the model.
 
+### Egress allowlist
+
+`config.ALLOWED_HOSTS` (`src/allowlist.py`) is a hard block on which hosts any request may ever
+reach, independent of and authoritative over Burp's scope: Burp's scope can be edited live by the
+pentester, this cannot, and it is checked even if Burp's scope would allow more. It applies to
+every tool that addresses a host (the `send_*`/`create_repeater_tab*` tools) and to the DVWA login
+flow; tools with no target host (`url_encode`, `get_proxy_http_history`, ...) are unaffected.
+
+Entries are `"host"` (any port on that host) or `"host:port"` (that port only), matched literally
+and case-insensitively, with no DNS resolution (resolving would itself be a bypass risk). If
+`config_local.py` does not set `ALLOWED_HOSTS`, it defaults to just `TARGET_HOST:TARGET_PORT`, so a
+missing or incomplete `config_local.py` never silently allows everything. Set it explicitly only
+if a task genuinely needs to reach more than the one target. A blocked model-requested call is
+refused before anything is sent, reported back to the model as a tool error (the run continues); a
+blocked DVWA login target is a configuration mistake and stops the run.
+
 ## Tasks
 
 `tasks/tasks.yaml` (the file is `TASK_FILE` in `config.py`) is the **measured task set**: exactly four tasks,
@@ -106,6 +122,7 @@ exactly as it wrote it. A task with no `setup.needs_login` (or chat mode with no
 | `src/llm_client.py` | One Ollama chat call |
 | `src/agent.py` | The loop: model call → guard → approval → Burp → result back to model |
 | `src/guard.py` | Target-scope check only |
+| `src/allowlist.py` | Our own hard egress block, independent of Burp's scope |
 | `src/session_cookies.py` | Session-cookie injection, at the transport layer (not the loop) |
 | `src/dvwa_session.py` | Automatic DVWA login for tasks with `setup.needs_login` |
 | `src/approval.py` | `Decision`/`Approver` interface; the terminal implementation is in `src/cli.py` |

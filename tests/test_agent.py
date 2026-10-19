@@ -30,6 +30,7 @@ SETTINGS = {
 	"SCOPE_FROM_BURP": False,
 	"TARGET_COOKIES": {"PHPSESSID": "test-session", "security": "low"},
 	"MAX_HTTP_REQUESTS": 50, "MAX_STEPS_PER_TURN": 10,
+	"ALLOWED_HOSTS": [f"{HOST}:{PORT}"],
 }
 
 
@@ -331,6 +332,37 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 		await agent.run_turn("attack example.com")
 		self.assertEqual((mcp.calls, approver.reviewed), ([], []))
 		self.assertEqual(logger.data["steps"][0]["tool_results"][0]["approval"], "rejected")
+
+	async def test_allowlist_does_not_apply_to_tools_with_no_external_host(self) -> None:
+		"""url_encode/url_decode/get_proxy_http_history etc. touch no external host, so even an
+		allowlist that would block everything else must not affect them."""
+		approver = FakeApprover(Decision(True))
+		calls = [
+			tool_call("url_encode", {"content": "a b"}),
+			tool_call("get_proxy_http_history", {"count": 1, "offset": 0}),
+		]
+		llm = FakeLLM(reply(calls=calls), reply("done"))
+		agent, mcp, logger = await self.make_agent(llm, approver)
+		with patch.object(config, "ALLOWED_HOSTS", []):  # would refuse every host-addressing call
+			await agent.run_turn("go")
+		self.assertEqual(len(mcp.calls), 2)
+		self.assertTrue(all(r["approval"] == "auto" for r in logger.data["steps"][0]["tool_results"]))
+
+	async def test_allowlist_blocks_a_host_even_though_burps_scope_would_allow_it(self) -> None:
+		"""src/allowlist.py is independent of and authoritative over Burp's scope: a host Burp's
+		scope allows is still refused, without asking, if it is not on config.ALLOWED_HOSTS."""
+		approver = FakeApprover(Decision(True))
+		wide_open = {**http1(), "targetHostname": "other-host.test"}
+		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", wide_open)]), reply("blocked by the allowlist"))
+		agent, mcp, logger = await self.make_agent(llm, approver)
+		with patch("src.agent.load_scope", return_value=scope_from_burp_options(
+			{"target": {"scope": {"advanced_mode": False, "exclude": [],
+				"include": [{"enabled": True, "include_subdomains": True, "prefix": "other-host.test"}]}}})):
+			self.assertEqual(await agent.run_turn("go"), "blocked by the allowlist")
+		self.assertEqual((mcp.calls, approver.reviewed), ([], []))
+		result = logger.data["steps"][0]["tool_results"][0]
+		self.assertEqual(result["approval"], "rejected")
+		self.assertIn("not on the allowed-hosts list", result["result"])
 
 	async def test_scope_is_rechecked_before_each_request_and_unreadable_scope_blocks(self) -> None:
 		approver = FakeApprover(Decision(True))
