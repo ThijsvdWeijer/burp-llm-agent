@@ -17,9 +17,10 @@ from src.agent import Agent, AgentError
 from src.approval import Decision, TurnAborted
 from src.llm_client import LLMError
 from src.cli import CliApprover, safe
-from src.guard import GuardError, check_scope, with_session_cookies
+from src.guard import GuardError, check_scope
 from src.run_logger import RunLogger, redact_secrets
 from src.scope import ScopeError, scope_from_burp_options, scope_from_config
+from src.session_cookies import CookieSessionClient
 from src.tasks import load_task
 from src.tool_adapter import select_enabled_tools, to_ollama_tool, tool_result_text
 
@@ -173,17 +174,6 @@ class GuardTests(unittest.TestCase):
 		with self.assertRaises(GuardError):
 			check_scope("create_repeater_tab", {**http1(), "targetHostname": "example.com"}, self.scope)
 
-	def test_cookies_merge_into_http1_without_mutating_input(self) -> None:
-		args = {**http1(), "content": "GET / HTTP/1.1\r\nCookie: PHPSESSID=old; theme=dark\r\n\r\n"}
-		updated = with_session_cookies("send_http1_request", args)
-		self.assertIn("Cookie: PHPSESSID=test-session; theme=dark; security=low", updated["content"])
-		self.assertIn("PHPSESSID=old", args["content"])
-
-	def test_cookies_added_to_http2_headers(self) -> None:
-		args = {"headers": [{"name": "accept", "value": "*/*"}], "targetHostname": HOST, "targetPort": PORT, "usesHttps": False}
-		updated = with_session_cookies("send_http2_request", args)
-		self.assertEqual(updated["headers"][-1], {"name": "cookie", "value": "PHPSESSID=test-session; security=low"})
-
 
 BURP_SCOPE = {"target": {"scope": {"advanced_mode": False, "exclude": [], "include": [
 	{"enabled": True, "include_subdomains": True, "prefix": "example.com"},
@@ -225,16 +215,12 @@ class ScopeTests(unittest.TestCase):
 		with self.assertRaises(ScopeError):
 			scope_from_burp_options({})
 
-	def test_guard_checks_the_request_path_and_cookies_go_to_cookie_host_only(self) -> None:
+	def test_guard_checks_the_request_path_against_the_scope(self) -> None:
 		scope = scope_from_burp_options(BURP_SCOPE)
-		with patch.multiple(config, TARGET_HOST="10.0.0.5", TARGET_PORT=4280):
-			ok = {**http1("/app/x"), "targetHostname": "10.0.0.5", "targetPort": 4280}
-			check_scope("send_http1_request", ok, scope)
-			with self.assertRaises(GuardError):
-				check_scope("send_http1_request", {**ok, "content": "GET /admin HTTP/1.1\r\n\r\n"}, scope)
-			self.assertIn("Cookie:", with_session_cookies("send_http1_request", ok)["content"])
-			other = {**http1(), "targetHostname": "example.com", "targetPort": 80}
-			self.assertNotIn("Cookie:", with_session_cookies("send_http1_request", other)["content"])
+		ok = {**http1("/app/x"), "targetHostname": "10.0.0.5", "targetPort": 4280}
+		check_scope("send_http1_request", ok, scope)
+		with self.assertRaises(GuardError):
+			check_scope("send_http1_request", {**ok, "content": "GET /admin HTTP/1.1\r\n\r\n"}, scope)
 
 
 class RedactionTests(unittest.TestCase):
@@ -306,8 +292,10 @@ class FakeApprover:
 class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 	async def make_agent(self, llm: FakeLLM, approver: FakeApprover) -> tuple[Agent, FakeMCP, RunLogger]:
 		mcp = FakeMCP()
+		# Mirrors main.py's wiring: the agent only ever sees a (possibly) cookie-injecting wrapper.
+		session_mcp = CookieSessionClient(mcp, dict(config.TARGET_COOKIES), config.TARGET_HOST, config.TARGET_PORT, config.TARGET_HTTPS)
 		logger = RunLogger(tempfile.mkdtemp(), "t", "fake")
-		return await Agent.create(llm, mcp, approver, logger), mcp, logger  # type: ignore[arg-type]
+		return await Agent.create(llm, session_mcp, approver, logger), mcp, logger  # type: ignore[arg-type]
 
 	async def test_approved_call_runs_with_cookies_and_result_returns_to_model(self) -> None:
 		approver = FakeApprover(Decision(True))

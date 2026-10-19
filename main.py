@@ -10,9 +10,11 @@ import config
 from src import cli
 from src.agent import Agent
 from src.approval import Approver, AutoApprover
+from src.dvwa_session import establish_session
 from src.llm_client import LLMError, OllamaChatClient
 from src.mcp_client import BurpMCPClient, MCPTransportError, exception_messages
 from src.run_logger import RunLogger
+from src.session_cookies import CookieSessionClient
 from src.tasks import Task, load_task
 
 INTERRUPTED = 130  # exit code of a run stopped with Ctrl-C
@@ -37,6 +39,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 	if args.temperature is not None and args.temperature < 0:
 		parser.error("--temperature must not be negative")
 	return args
+
+
+def _resolve_target(task: Task | None) -> tuple[str, int, bool]:
+	"""The host/port/https for login and cookie injection: the task's override, else config."""
+	if task and task.target:
+		return task.target.host, task.target.port, task.target.https
+	return config.TARGET_HOST, config.TARGET_PORT, config.TARGET_HTTPS
 
 
 def make_llm(args: argparse.Namespace, run_index: int = 0) -> OllamaChatClient:
@@ -64,7 +73,19 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 	code = 0
 	try:
 		async with BurpMCPClient(config.BURP_MCP_URL, config.BURP_SSE_READ_TIMEOUT).connect() as mcp:
-			agent = await Agent.create(llm, mcp, approver, logger, notify=cli.progress, on_token=cli.stream_token)
+			host, port, https = _resolve_target(task)
+			needs_login = bool(task and task.setup and task.setup.get("needs_login"))
+			if needs_login:
+				cli.progress(f"Logging in to DVWA at {host}:{port} (security={task.setup.get('dvwa_security', 'low')})...")
+			cookies = await establish_session(
+				mcp, task, host=host, port=port, https=https, login_path=config.DVWA_LOGIN_PATH,
+				username=config.DVWA_USERNAME, password=config.DVWA_PASSWORD, fallback_cookies=config.TARGET_COOKIES,
+			)
+			logger.add_metadata({"dvwa_login": {
+				"done": needs_login, "security": task.setup.get("dvwa_security") if needs_login else None,
+			}})
+			session_mcp = CookieSessionClient(mcp, cookies, host, port, https)
+			agent = await Agent.create(llm, session_mcp, approver, logger, notify=cli.progress, on_token=cli.stream_token)
 			if task:
 				print(f"\n=== {task.id} with {llm.model} (run {run_index + 1}/{args.repeat}) ===")
 				output = await agent.run_turn(task.prompt)  # streamed to the console as it is written

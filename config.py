@@ -32,6 +32,12 @@ TARGET_PORT = 4280
 TARGET_HTTPS = False
 TARGET_COOKIES: dict[str, str] = {}  # merged into requests to TARGET_HOST only; set in config_local.py
 
+# ──────────────────────────── DVWA login (tasks whose setup.needs_login is true) ────────────────────────────
+# Run once per run, before the agent loop starts (src/dvwa_session.py); replaces TARGET_COOKIES for that run.
+DVWA_LOGIN_PATH = "/login.php"
+DVWA_USERNAME = "admin"
+DVWA_PASSWORD = "password"  # never logged; override in config_local.py if your DVWA differs
+
 # ──────────────────────────── Agent limits ────────────────────────────
 MAX_STEPS_PER_TURN = 10  # model calls allowed per pentester message
 MAX_HTTP_REQUESTS = 50  # request-sending tool calls allowed per session

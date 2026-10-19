@@ -10,7 +10,7 @@ from typing import Any
 
 import config
 from src.approval import Approver, TurnAborted
-from src.guard import GuardError, check_scope, with_session_cookies
+from src.guard import GuardError, check_scope
 from src.llm_client import LLMError, OllamaChatClient
 from src.mcp_client import BurpMCPClient
 from src.scope import Scope, ScopeError, load_scope
@@ -161,7 +161,6 @@ class Agent:
 			if name in config.SCOPED_TOOLS:
 				await self._refresh_scope()  # fresh scope immediately before every request
 			check_scope(name, arguments, self.scope)
-			request = with_session_cookies(name, arguments)
 		except (GuardError, ScopeError) as error:
 			return self._reply(step, name, "rejected", f"ERROR: {error}", started)
 		key = name + json.dumps(arguments, sort_keys=True)
@@ -175,7 +174,7 @@ class Agent:
 
 		approval = "auto"
 		if config.TOOL_POLICY[name] == config.ASK:
-			decision = await self.approver.review(name, redact_secrets(request))
+			decision = await self.approver.review(name, redact_secrets(arguments))
 			if not decision.approved:
 				reason = decision.reason or "no reason given"
 				return self._reply(step, name, "denied", f"DENIED by the pentester for this call only (they may ask again later): {reason}", started)
@@ -184,7 +183,9 @@ class Agent:
 		if name in config.SCOPED_TOOLS:
 			self.request_count += 1
 		self.notify(f"Calling Burp tool {name}...")
-		text = tool_result_text(await self.mcp.call_tool(name, request))
+		# self.mcp may be a session-cookie-injecting wrapper (src/session_cookies.py): the model's
+		# call is approved exactly as it wrote it, and any session cookie is added beyond this point.
+		text = tool_result_text(await self.mcp.call_tool(name, arguments))
 		self._reply(step, name, approval, text, started)
 
 	def _reply(self, step: dict[str, Any], name: str, approval: str, text: str, started: float) -> None:

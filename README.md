@@ -12,7 +12,9 @@ approves or denies each one that sends traffic or changes Burp.
 2. Ollama running, with the model from `config.py` pulled (`MODEL`).
 3. Burp Suite with the MCP server extension listening on `BURP_MCP_URL` (default `http://127.0.0.1:9876/`).
 4. The target (DVWA) reachable. Copy `config_local.example.py` to `config_local.py` and set
-   `TARGET_HOST`, `TARGET_PORT` and optionally `TARGET_COOKIES`. This file is gitignored.
+   `TARGET_HOST` and `TARGET_PORT`. This file is gitignored. Tasks whose `setup.needs_login` is
+   true log in to DVWA automatically (see **DVWA login** below); `TARGET_COOKIES` is only a
+   manual fallback for chat mode or a task with no `setup`.
 
 ## Run
 
@@ -74,16 +76,26 @@ task id and field, for example `Task 'a', field 'prompt': is required`. Run one 
 **These are validated and stored, but not yet read by any scoring.** Tool names in `tools` and `expected_tools` must
 exist in `TOOL_POLICY`, and `expected_tools` must be offered by the task's own `tools`.
 
-**Not applied yet:** `target`, `tools`, `skill`, `setup` and `follow_ups` are validated and logged with the run
-but the agent does not use them yet (the loop still runs single-turn, with the global tool policy).
+**Applied:** `setup.needs_login` and `setup.dvwa_security` (DVWA login, see below); `target` is applied for that
+same login and for cookie injection. **Not applied yet:** `tools`, `skill` and `follow_ups` are validated and
+logged with the run but the agent does not use them yet (the loop still runs single-turn, with the global tool
+policy and the global `TOOL_POLICY` tool set).
 
 Tip: quote any text that contains a colon (`"Step 1: log in"`), otherwise YAML reads it as a mapping.
 A complete example using every field is `tests/fixtures/example_tasks.yaml`, and the two old placeholder tasks
 are in `tests/fixtures/legacy_tasks.yaml` (fixtures, not part of the measured set).
 
-**DVWA security level:** `setup.dvwa_security` is not applied yet, so the level a run is actually tested at comes
-from whatever DVWA's `security` cookie is set to in `TARGET_COOKIES` (`config_local.py`). Match it by hand to the
-task you are running until the runner applies `setup` automatically.
+### DVWA login
+
+A task with `setup.needs_login: true` is logged in to DVWA automatically, once per run, before the agent loop
+starts: `src/dvwa_session.py` sends a real login (GET the login page for its token, POST the credentials) through
+Burp, and sets DVWA's `security` cookie to `setup.dvwa_security`. This replaces the old manual-cookie step; the
+model never sees any of it (no prompt, no approval) and `config.TARGET_COOKIES` is untouched. Credentials and the
+login path come from `config.py` (`DVWA_USERNAME`, `DVWA_PASSWORD`, `DVWA_LOGIN_PATH`), never from a task.
+The resulting session is injected into every request aimed at the target host at the transport layer
+(`src/session_cookies.py`), not in the agent loop, so the pentester's approval prompt shows the model's request
+exactly as it wrote it. A task with no `setup.needs_login` (or chat mode with no task) falls back to the static
+`TARGET_COOKIES`, unchanged from before.
 
 ## Layout
 
@@ -93,7 +105,9 @@ task you are running until the runner applies `setup` automatically.
 | `src/mcp_client.py` | Pure SSE transport to Burp, no LLM logic |
 | `src/llm_client.py` | One Ollama chat call |
 | `src/agent.py` | The loop: model call → guard → approval → Burp → result back to model |
-| `src/guard.py` | Target-scope check and session-cookie injection |
+| `src/guard.py` | Target-scope check only |
+| `src/session_cookies.py` | Session-cookie injection, at the transport layer (not the loop) |
+| `src/dvwa_session.py` | Automatic DVWA login for tasks with `setup.needs_login` |
 | `src/approval.py` | `Decision`/`Approver` interface; the terminal implementation is in `src/cli.py` |
 | `src/cli.py` | Terminal I/O: approval prompt, chat loop, history |
 | `src/tool_adapter.py` | MCP tool schemas/results ⇄ Ollama format |
@@ -108,7 +122,8 @@ A denied call returns your reason to the model.
 
 Each session writes `logs/<timestamp>_<chat|task-id>.json`: model, every step (new messages,
 model response, tool calls and results with approval outcome, timing, token counts), and the
-final output. Cookie values are redacted.
+final output. Cookie values are redacted. A `dvwa_login` entry records whether an automatic
+login ran and at which security level, never the password or the full cookie value.
 
 ## Tests
 
