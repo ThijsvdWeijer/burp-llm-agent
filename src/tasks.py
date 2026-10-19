@@ -18,8 +18,9 @@ import yaml
 
 import config
 
-# Placeholder difficulty levels; the test plan may rename them. An unknown level only warns.
-KNOWN_LEVELS = ("L1", "L2", "L3")
+# Placeholder difficulty levels plus "control" (a task whose correct answer is "not vulnerable").
+# The test plan may rename them; an unknown level only warns.
+KNOWN_LEVELS = ("L1", "L2", "L3", "control")
 
 _TASK_FIELDS = {"id", "title", "complexity", "prompt", "target", "tools", "skill", "setup", "follow_ups", "ground_truth"}
 _TARGET_FIELDS = {"host", "port", "https"}

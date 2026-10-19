@@ -18,8 +18,8 @@ approves or denies each one that sends traffic or changes Burp.
 
 ```
 python main.py                                          # interactive chat (/history, /help, /quit)
-python main.py --task dvwa-login-page                   # one task from tasks/tasks.yaml, then exit
-python main.py --task dvwa-login-page --auto-approve    # unattended run, no approval prompts
+python main.py --task sqli-low                          # one task from tasks/tasks.yaml, then exit
+python main.py --task sqli-low --auto-approve           # unattended run, no approval prompts
 ```
 
 Flags override `config.py` for that run only (the effective settings are written to the run log):
@@ -50,14 +50,16 @@ for the model.
 
 ## Tasks
 
-Tasks live in `tasks/tasks.yaml` (the file is `TASK_FILE` in `config.py`) and are loaded and validated by
-`src/tasks.py`. Validation covers the whole file, reports every problem at once, and names the task id and field,
-for example `Task 'a', field 'prompt': is required`. Run one with `python main.py --task <id>`.
+`tasks/tasks.yaml` (the file is `TASK_FILE` in `config.py`) is the **measured task set**: exactly four tasks,
+`sqli-low`, `sqli-high`, `cmdi-low` and `sqli-impossible-control`. The three SQL injection prompts are identical;
+only `dvwa_security` and `complexity` differ. Every task offers the same four tools. Tasks are loaded and
+validated by `src/tasks.py`. Validation covers the whole file, reports every problem at once, and names the
+task id and field, for example `Task 'a', field 'prompt': is required`. Run one with `python main.py --task <id>`.
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
 | `id` | text | yes | unique; names the run log |
-| `complexity` | text | yes | `L1` / `L2` / `L3` (placeholders, `KNOWN_LEVELS` in `src/tasks.py`; an unknown value only warns) |
+| `complexity` | text | yes | `L1` / `L2` / `L3` / `control` (`KNOWN_LEVELS` in `src/tasks.py`; placeholders the test plan may rename; an unknown value only warns) |
 | `prompt` | text | yes | the instruction sent to the model |
 | `title` | text | no | short readable name |
 | `target` | `{host, port, https}` | no | replaces the config target; absent = use the config target |
@@ -76,7 +78,12 @@ exist in `TOOL_POLICY`, and `expected_tools` must be offered by the task's own `
 but the agent does not use them yet (the loop still runs single-turn, with the global tool policy).
 
 Tip: quote any text that contains a colon (`"Step 1: log in"`), otherwise YAML reads it as a mapping.
-A complete example using every field is `tests/fixtures/example_tasks.yaml` (a fixture, not part of the real task set).
+A complete example using every field is `tests/fixtures/example_tasks.yaml`, and the two old placeholder tasks
+are in `tests/fixtures/legacy_tasks.yaml` (fixtures, not part of the measured set).
+
+**DVWA security level:** `setup.dvwa_security` is not applied yet, so the level a run is actually tested at comes
+from whatever DVWA's `security` cookie is set to in `TARGET_COOKIES` (`config_local.py`). Match it by hand to the
+task you are running until the runner applies `setup` automatically.
 
 ## Layout
 

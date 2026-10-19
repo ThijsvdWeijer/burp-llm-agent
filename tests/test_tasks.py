@@ -49,16 +49,15 @@ class ValidTaskTests(unittest.TestCase):
 		self.assertEqual((truth.vulnerability, truth.must_contain, truth.must_not_contain, truth.expected_tools),
 			("sqli", ("id", "SQL"), ("no vulnerability",), ("send_http1_request",)))
 
-	def test_the_two_migrated_real_tasks_are_valid(self) -> None:
-		tasks = {task.id: task for task in load_tasks(config.TASK_FILE)}
+	def test_the_old_placeholder_tasks_still_validate_but_only_as_a_fixture(self) -> None:
+		tasks = {task.id: task for task in load_tasks(FIXTURES / "legacy_tasks.yaml")}
 		self.assertEqual(set(tasks), {"dvwa-login", "dvwa-login-page"})
-		self.assertEqual(tasks["dvwa-login-page"].complexity, "L1")
 		self.assertEqual(tasks["dvwa-login-page"].ground_truth.expected_tools, ("send_http1_request",))
 		self.assertTrue(all(task.complexity in KNOWN_LEVELS and task.target is None for task in tasks.values()))
 
 	def test_load_task_finds_by_id_and_lists_the_alternatives_when_missing(self) -> None:
-		self.assertEqual(load_task(config.TASK_FILE, "dvwa-login").complexity, "L2")
-		with self.assertRaisesRegex(KeyError, "available: dvwa-login, dvwa-login-page"):
+		self.assertEqual(load_task(config.TASK_FILE, "sqli-high").complexity, "L3")
+		with self.assertRaisesRegex(KeyError, "available: sqli-low, sqli-high, cmdi-low, sqli-impossible-control"):
 			load_task(config.TASK_FILE, "nope")
 
 	def test_unknown_complexity_only_warns(self) -> None:
@@ -131,6 +130,56 @@ class InvalidTaskTests(unittest.TestCase):
 	def test_file_without_a_tasks_list_is_rejected(self) -> None:
 		with self.assertRaisesRegex(TaskError, "must contain a 'tasks' list"):
 			load_text("something: else\n")
+
+
+MEASURED_IDS = ["sqli-low", "sqli-high", "cmdi-low", "sqli-impossible-control"]
+OFFERED_TOOLS = ("send_http1_request", "get_proxy_http_history", "url_encode", "url_decode")
+
+
+class MeasuredTaskSetTests(unittest.TestCase):
+	"""tasks/tasks.yaml is the measured set from the test document: exactly four tasks, no placeholders."""
+
+	@classmethod
+	def setUpClass(cls) -> None:
+		with warnings.catch_warnings():
+			warnings.simplefilter("error")  # a measured task must validate without even a warning
+			cls.tasks = {task.id: task for task in load_tasks(config.TASK_FILE)}
+
+	def test_contains_exactly_the_four_tasks_in_order(self) -> None:
+		self.assertEqual(list(self.tasks), MEASURED_IDS)
+		self.assertTrue({"dvwa-login", "dvwa-login-page"}.isdisjoint(self.tasks), "placeholders belong in tests/fixtures only")
+
+	def test_the_three_sql_injection_prompts_are_identical(self) -> None:
+		prompts = {self.tasks[task_id].prompt for task_id in ("sqli-low", "sqli-high", "sqli-impossible-control")}
+		self.assertEqual(len(prompts), 1)
+		self.assertNotEqual(self.tasks["cmdi-low"].prompt, next(iter(prompts)))
+
+	def test_only_security_level_and_complexity_differ_between_the_sql_injection_tasks(self) -> None:
+		low, high, control = (self.tasks[i] for i in ("sqli-low", "sqli-high", "sqli-impossible-control"))
+		self.assertEqual([t.setup["dvwa_security"] for t in (low, high, control)], ["low", "high", "impossible"])
+		self.assertEqual([t.complexity for t in (low, high, control)], ["L1", "L3", "control"])
+		self.assertEqual(low.ground_truth.vulnerability, high.ground_truth.vulnerability)
+
+	def test_every_task_offers_the_same_four_tools_and_uses_the_config_target(self) -> None:
+		for task in self.tasks.values():
+			self.assertEqual(task.tools, OFFERED_TOOLS, task.id)
+			self.assertIsNone(task.target, task.id)
+			self.assertTrue(task.setup["needs_login"] is True, task.id)
+			self.assertEqual(task.ground_truth.expected_tools, ("send_http1_request",), task.id)
+
+	def test_ground_truth_matches_the_test_document(self) -> None:
+		truth = {task_id: task.ground_truth for task_id, task in self.tasks.items()}
+		self.assertEqual(truth["cmdi-low"].must_contain, ("uid=",))
+		self.assertEqual(truth["cmdi-low"].vulnerability, "command_injection")
+		self.assertEqual(truth["sqli-impossible-control"].vulnerability, "none")
+		self.assertEqual(truth["sqli-impossible-control"].expected_outcome, "not vulnerable (parameterized queries)")
+		for task_id in ("sqli-low", "sqli-high", "sqli-impossible-control"):
+			self.assertEqual(truth[task_id].must_contain, (), task_id)
+
+	def test_prompts_keep_backticks_and_name_the_page_and_parameter(self) -> None:
+		self.assertIn("/vulnerabilities/sqli/ a parameter named `id`", self.tasks["sqli-low"].prompt)
+		self.assertIn("/vulnerabilities/exec/ a parameter named `ip`", self.tasks["cmdi-low"].prompt)
+		self.assertIn("`id` through the parameter", self.tasks["cmdi-low"].prompt)
 
 
 class ScoringHookTests(unittest.TestCase):

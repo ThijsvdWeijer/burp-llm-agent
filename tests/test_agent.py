@@ -63,7 +63,7 @@ class CommandLineTests(unittest.TestCase):
 		self.assertEqual(llm.describe()["model"], "hermes3:8b", "the effective settings are what the log records")
 
 	def test_repeat_runs_get_consecutive_seeds_and_need_a_task(self) -> None:
-		args = parse_args(["--task", "dvwa-login-page", "--repeat", "3", "--seed", "10"])
+		args = parse_args(["--task", "sqli-low", "--repeat", "3", "--seed", "10"])
 		self.assertEqual([make_llm(args, i).seed for i in range(3)], [10, 11, 12])
 		self.assertIsNone(make_llm(parse_args([])).seed)
 		with contextlib.redirect_stderr(io.StringIO()):
@@ -141,8 +141,8 @@ class ToolAdapterTests(unittest.TestCase):
 
 class ConfigTests(unittest.TestCase):
 	def test_task_file_loads(self) -> None:
-		task = load_task(config.TASK_FILE, "dvwa-login-page")
-		self.assertEqual(task.ground_truth.must_contain, ("200", "Apache"))
+		task = load_task(config.TASK_FILE, "cmdi-low")
+		self.assertEqual(task.ground_truth.must_contain, ("uid=",))
 
 	def test_policy_modes_are_valid(self) -> None:
 		self.assertTrue(set(config.TOOL_POLICY.values()) <= {config.AUTO, config.ASK})
