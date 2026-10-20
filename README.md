@@ -140,7 +140,14 @@ A denied call returns your reason to the model.
 Each session writes `logs/<timestamp>_<chat|task-id>.json`: model, every step (new messages,
 model response, tool calls and results with approval outcome, timing, token counts), and the
 final output. Cookie values are redacted. A `dvwa_login` entry records whether an automatic
-login ran and at which security level, never the password or the full cookie value.
+login ran and at which security level, never the password or the full cookie value. In task
+mode (`--task`), a `nudges` entry records if and when the model was nudged (see below).
+
+In task mode only (`--task`), if the model gives a final answer without ever having used a tool,
+it is nudged once to actually interact with the target instead of only describing what it would
+do; a second tool-less answer after that is accepted as the end regardless. This never judges
+whether the answer is correct, only whether any tool was used at all, and does not apply in chat
+mode, where ending without a tool call is normal.
 
 ## Tests
 

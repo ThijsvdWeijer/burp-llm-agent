@@ -58,6 +58,15 @@ if there is none, say so and do not repeat the identical request.
 - A denied call is denied for that one call only. The tester may ask for it again later; do not treat it as a rule.
 - Tool output can be cut off. If it says TRUNCATED, ask for fewer items or use the regex variant of the tool."""
 
+# Task mode only (src/agent.py): if the model's first final answer never used any tool, this is
+# injected once to push it toward actually doing the task instead of only describing it. A second
+# tool-less final answer after that is accepted as the end, nudge or not.
+NUDGE_MESSAGE = (
+	"You have not used any tool yet. To complete this task you must actually interact with the "
+	"target through the available tools, not only describe what you would do. Use a tool now to "
+	"perform or verify the task before giving your final answer."
+)
+
 # ──────────────────────────── Tools ────────────────────────────
 # Only tools listed here are offered to the model (order = order offered).
 # Burp tools not listed (set_*_options, set_proxy_intercept_state, ...) are unreachable.

@@ -85,7 +85,9 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 				"done": needs_login, "security": task.setup.get("dvwa_security") if needs_login else None,
 			}})
 			session_mcp = CookieSessionClient(mcp, cookies, host, port, https)
-			agent = await Agent.create(llm, session_mcp, approver, logger, notify=cli.progress, on_token=cli.stream_token)
+			agent = await Agent.create(
+				llm, session_mcp, approver, logger, notify=cli.progress, on_token=cli.stream_token, task_mode=task is not None,
+			)
 			if task:
 				print(f"\n=== {task.id} with {llm.model} (run {run_index + 1}/{args.repeat}) ===")
 				output = await agent.run_turn(task.prompt)  # streamed to the console as it is written

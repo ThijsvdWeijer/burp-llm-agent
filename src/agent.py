@@ -29,7 +29,7 @@ class Agent:
 	def __init__(
 		self, llm: OllamaChatClient, mcp: BurpMCPClient, tools: list[dict[str, Any]],
 		approver: Approver, logger: RunLogger, scope: Scope, notify: Callable[[str], None] = lambda _: None,
-		on_token: Callable[[str], None] | None = None,
+		on_token: Callable[[str], None] | None = None, task_mode: bool = False,
 	) -> None:
 		self.llm = llm
 		self.mcp = mcp
@@ -39,6 +39,7 @@ class Agent:
 		self.scope = scope
 		self.notify = notify
 		self.on_token = on_token  # receives the model's text as it streams in
+		self.task_mode = task_mode  # only in task mode may a tool-less final answer be nudged once
 		self.messages: list[Any] = [self._system_message()]
 		self.request_count = 0
 		self._call_counts: dict[str, int] = {}  # identical-call counter, reset every pentester message
@@ -49,6 +50,7 @@ class Agent:
 	async def create(
 		cls, llm: OllamaChatClient, mcp: BurpMCPClient, approver: Approver, logger: RunLogger,
 		notify: Callable[[str], None] = lambda _: None, on_token: Callable[[str], None] | None = None,
+		task_mode: bool = False,
 	) -> Agent:
 		"""Discover Burp's tools and offer the ones listed in config.TOOL_POLICY."""
 		scope = await load_scope(mcp)
@@ -66,7 +68,9 @@ class Agent:
 			"selected_tools": {tool.name: config.TOOL_POLICY[tool.name] for tool in selected},
 		})
 		notify(f"Offering {len(selected)} of {len(discovered)} Burp tools to {llm.model}")
-		return cls(llm, mcp, [to_ollama_tool(tool) for tool in selected], approver, logger, scope, notify, on_token)
+		return cls(
+			llm, mcp, [to_ollama_tool(tool) for tool in selected], approver, logger, scope, notify, on_token, task_mode,
+		)
 
 	def _system_message(self) -> dict[str, str]:
 		return {"role": "system", "content": config.SYSTEM_PROMPT.format(scope=self.scope.describe())}
@@ -101,12 +105,32 @@ class Agent:
 			raise
 
 	async def _loop(self) -> str:
-		"""Model call, tool calls, model call... until a final answer or the step limit."""
-		for _ in range(config.MAX_STEPS_PER_TURN):
+		"""Model call, tool calls, model call... until a final answer or the step limit.
+
+		Task mode only: a final answer before any tool was ever used in this turn is nudged
+		once, to catch a model that narrates instead of acting. This never judges whether an
+		answer is good, only whether a tool was used at all; a second tool-less final answer
+		after the nudge is accepted as the end, same as if nudging were off (chat mode always is).
+		"""
+		used_a_tool = False
+		nudged = False
+		for step_number in range(1, config.MAX_STEPS_PER_TURN + 1):
 			message, step = await self._ask_model(self.tools)
 			calls = list(message.tool_calls or [])
 			if not calls:
+				if self.task_mode and not used_a_tool and not nudged:
+					nudged = True
+					step["nudged"] = True
+					self.logger.data.setdefault("nudges", []).append(
+						{"turn": self.turn, "step": step_number, "stopped_without_tool_after": None}
+					)
+					self.notify("No tool used yet; nudging the model once before accepting a final answer")
+					self.messages.append({"role": "user", "content": config.NUDGE_MESSAGE})
+					continue
+				if nudged:
+					self.logger.data["nudges"][-1]["stopped_without_tool_after"] = not used_a_tool
 				return message.content or ""
+			used_a_tool = True
 			for call in calls:
 				await self._handle_tool_call(call, step)
 		self.notify(f"Step limit ({config.MAX_STEPS_PER_TURN}) reached; asking the model to summarise")
@@ -127,6 +151,7 @@ class Agent:
 			"model_response": json_safe(message),
 			"tool_calls": [],
 			"tool_results": [],
+			"nudged": False,  # task mode only: set True on the step whose tool-less answer triggered the nudge
 			"duration_seconds": time.perf_counter() - started,
 			"token_counts": {
 				"prompt_eval_count": getattr(response, "prompt_eval_count", None),

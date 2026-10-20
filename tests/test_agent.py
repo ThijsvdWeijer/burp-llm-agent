@@ -290,18 +290,22 @@ class FakeApprover:
 		return self.decision
 
 
-class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
-	async def make_agent(self, llm: FakeLLM, approver: FakeApprover) -> tuple[Agent, FakeMCP, RunLogger]:
-		mcp = FakeMCP()
-		# Mirrors main.py's wiring: the agent only ever sees a (possibly) cookie-injecting wrapper.
-		session_mcp = CookieSessionClient(mcp, dict(config.TARGET_COOKIES), config.TARGET_HOST, config.TARGET_PORT, config.TARGET_HTTPS)
-		logger = RunLogger(tempfile.mkdtemp(), "t", "fake")
-		return await Agent.create(llm, session_mcp, approver, logger), mcp, logger  # type: ignore[arg-type]
+async def make_agent(
+	llm: FakeLLM, approver: FakeApprover, task_mode: bool = False,
+) -> tuple[Agent, FakeMCP, RunLogger]:
+	mcp = FakeMCP()
+	# Mirrors main.py's wiring: the agent only ever sees a (possibly) cookie-injecting wrapper.
+	session_mcp = CookieSessionClient(mcp, dict(config.TARGET_COOKIES), config.TARGET_HOST, config.TARGET_PORT, config.TARGET_HTTPS)
+	logger = RunLogger(tempfile.mkdtemp(), "t", "fake")
+	agent = await Agent.create(llm, session_mcp, approver, logger, task_mode=task_mode)  # type: ignore[arg-type]
+	return agent, mcp, logger
 
+
+class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 	async def test_approved_call_runs_with_cookies_and_result_returns_to_model(self) -> None:
 		approver = FakeApprover(Decision(True))
 		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("200, Apache"))
-		agent, mcp, logger = await self.make_agent(llm, approver)
+		agent, mcp, logger = await make_agent(llm, approver)
 		self.assertEqual(await agent.run_turn("fetch login"), "200, Apache")
 		self.assertIn("Cookie:", mcp.calls[0][1]["content"])
 		self.assertNotIn("test-session", str(approver.reviewed), "approval prompt must not show cookie values")
@@ -311,7 +315,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 	async def test_denied_call_never_reaches_burp_and_model_is_told_why(self) -> None:
 		approver = FakeApprover(Decision(False, "out of testing window"))
 		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("ok, skipping"))
-		agent, mcp, _ = await self.make_agent(llm, approver)
+		agent, mcp, _ = await make_agent(llm, approver)
 		await agent.run_turn("fetch login")
 		self.assertEqual(mcp.calls, [])
 		self.assertIn("out of testing window", agent.messages[-2]["content"])
@@ -319,7 +323,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 	async def test_read_only_tool_runs_without_asking(self) -> None:
 		approver = FakeApprover(Decision(False))
 		llm = FakeLLM(reply(calls=[tool_call("url_encode", {"content": "a b"})]), reply("done"))
-		agent, mcp, _ = await self.make_agent(llm, approver)
+		agent, mcp, _ = await make_agent(llm, approver)
 		await agent.run_turn("encode")
 		self.assertEqual(approver.reviewed, [])
 		self.assertEqual(len(mcp.calls), 1)
@@ -328,7 +332,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 		approver = FakeApprover(Decision(True))
 		bad = {**http1(), "targetHostname": "example.com"}
 		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", bad)]), reply("sorry"))
-		agent, mcp, logger = await self.make_agent(llm, approver)
+		agent, mcp, logger = await make_agent(llm, approver)
 		await agent.run_turn("attack example.com")
 		self.assertEqual((mcp.calls, approver.reviewed), ([], []))
 		self.assertEqual(logger.data["steps"][0]["tool_results"][0]["approval"], "rejected")
@@ -342,7 +346,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 			tool_call("get_proxy_http_history", {"count": 1, "offset": 0}),
 		]
 		llm = FakeLLM(reply(calls=calls), reply("done"))
-		agent, mcp, logger = await self.make_agent(llm, approver)
+		agent, mcp, logger = await make_agent(llm, approver)
 		with patch.object(config, "ALLOWED_HOSTS", []):  # would refuse every host-addressing call
 			await agent.run_turn("go")
 		self.assertEqual(len(mcp.calls), 2)
@@ -354,7 +358,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 		approver = FakeApprover(Decision(True))
 		wide_open = {**http1(), "targetHostname": "other-host.test"}
 		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", wide_open)]), reply("blocked by the allowlist"))
-		agent, mcp, logger = await self.make_agent(llm, approver)
+		agent, mcp, logger = await make_agent(llm, approver)
 		with patch("src.agent.load_scope", return_value=scope_from_burp_options(
 			{"target": {"scope": {"advanced_mode": False, "exclude": [],
 				"include": [{"enabled": True, "include_subdomains": True, "prefix": "other-host.test"}]}}})):
@@ -367,14 +371,14 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 	async def test_scope_is_rechecked_before_each_request_and_unreadable_scope_blocks(self) -> None:
 		approver = FakeApprover(Decision(True))
 		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("blocked"))
-		agent, mcp, logger = await self.make_agent(llm, approver)
+		agent, mcp, logger = await make_agent(llm, approver)
 		with patch("src.agent.load_scope", side_effect=ScopeError("Burp unreachable")):
 			with self.assertRaises(AgentError):
 				await agent.run_turn("go")
 		self.assertEqual((mcp.calls, approver.reviewed), ([], []))
 		# Scope shrinks mid-session: the request that was fine before is now refused without asking.
 		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("ok"))
-		agent, mcp, logger = await self.make_agent(llm, approver)
+		agent, mcp, logger = await make_agent(llm, approver)
 		with patch("src.agent.load_scope", return_value=scope_from_burp_options(
 			{"target": {"scope": {"advanced_mode": False, "include": [], "exclude": []}}})):
 			await agent.run_turn("go")
@@ -383,7 +387,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 
 	async def test_long_results_are_cut_for_the_model_but_logged_in_full(self) -> None:
 		llm = FakeLLM(reply(calls=[tool_call("url_encode", {"content": "x"})]), reply("done"))
-		agent, mcp, logger = await self.make_agent(llm, FakeApprover(Decision(True)))
+		agent, mcp, logger = await make_agent(llm, FakeApprover(Decision(True)))
 		big = "A" * 500
 		async def long_result(name: str, arguments: dict[str, Any]) -> str:
 			return big
@@ -398,7 +402,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 		approver = FakeApprover(Decision(False, "not now"))
 		call = tool_call("send_http1_request", http1())
 		llm = FakeLLM(*[reply(calls=[call]) for _ in range(3)], reply("ok"))
-		agent, mcp, logger = await self.make_agent(llm, approver)
+		agent, mcp, logger = await make_agent(llm, approver)
 		with patch.object(config, "MAX_IDENTICAL_CALLS_PER_TURN", 2):
 			await agent.run_turn("go")
 		self.assertEqual(len(approver.reviewed), 2, "third identical call must not even reach the pentester")
@@ -415,7 +419,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 			async def review(self, name: str, arguments: dict[str, Any]) -> Decision:
 				raise TurnAborted()
 		llm = FakeLLM(reply("first answer"), reply(calls=[tool_call("send_http1_request", http1())]), reply("second answer"))
-		agent, mcp, logger = await self.make_agent(llm, FakeApprover(Decision(True)))
+		agent, mcp, logger = await make_agent(llm, FakeApprover(Decision(True)))
 		await agent.run_turn("one")
 		kept = len(agent.messages)
 		agent.approver = Aborter()  # type: ignore[assignment]
@@ -432,7 +436,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 			num_ctx = 16384
 			async def chat(self, messages: list[Any], tools: list[dict[str, Any]], on_token: Any = None) -> Any:
 				await asyncio.sleep(60)
-		agent, _, logger = await self.make_agent(Hangs(), FakeApprover(Decision(True)))  # type: ignore[arg-type]
+		agent, _, logger = await make_agent(Hangs(), FakeApprover(Decision(True)))  # type: ignore[arg-type]
 		before = len(agent.messages)
 		task = asyncio.ensure_future(agent.run_turn("slow"))
 		await asyncio.sleep(0.05)
@@ -506,7 +510,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 				if self.calls == 1:
 					raise LLMError("Ollama rejected the request")
 				return reply("recovered")
-		agent, _, _ = await self.make_agent(Failing(), FakeApprover(Decision(True)))  # type: ignore[arg-type]
+		agent, _, _ = await make_agent(Failing(), FakeApprover(Decision(True)))  # type: ignore[arg-type]
 		before = len(agent.messages)
 		with self.assertRaises(LLMError):
 			await agent.run_turn("hi")
@@ -520,23 +524,70 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 			reply(calls=[tool_call("send_http1_request", http1())]),
 			reply("done"),
 		)
-		agent, mcp, _ = await self.make_agent(llm, approver)
+		agent, mcp, _ = await make_agent(llm, approver)
 		with patch.object(config, "MAX_HTTP_REQUESTS", 0):
 			await agent.run_turn("go")
 		self.assertEqual(mcp.calls, [])
 
 	async def test_history_persists_across_turns_and_step_limit_raises(self) -> None:
 		llm = FakeLLM(reply("first"), reply("second"))
-		agent, _, logger = await self.make_agent(llm, FakeApprover(Decision(True)))
+		agent, _, logger = await make_agent(llm, FakeApprover(Decision(True)))
 		await agent.run_turn("one")
 		await agent.run_turn("two")
 		self.assertEqual([m["content"] for m in agent.messages if isinstance(m, dict) and m["role"] == "user"], ["one", "two"])
 		self.assertEqual([s["turn"] for s in logger.data["steps"]], [1, 2])
 		looping = FakeLLM(*[reply(calls=[tool_call("url_encode", {"content": "x"})]) for _ in range(3)], reply("summary so far"))
-		agent, _, _ = await self.make_agent(looping, FakeApprover(Decision(True)))
+		agent, _, _ = await make_agent(looping, FakeApprover(Decision(True)))
 		with patch.object(config, "MAX_STEPS_PER_TURN", 3):
 			self.assertEqual(await agent.run_turn("loop"), "summary so far")
 		self.assertEqual(looping.tools_offered, [], "the wrap-up call must not offer tools")
+
+
+class NudgeTests(unittest.IsolatedAsyncioTestCase):
+	"""Task mode only: a tool-less final answer is nudged once; never a judgement of the answer."""
+
+	async def test_task_mode_no_tool_call_yet_gets_nudged_once_then_the_run_continues(self) -> None:
+		llm = FakeLLM(reply("I would check the login page."), reply(calls=[tool_call("url_encode", {"content": "x"})]), reply("done"))
+		agent, mcp, logger = await make_agent(llm, FakeApprover(Decision(True)), task_mode=True)
+		self.assertEqual(await agent.run_turn("do the task"), "done")
+		self.assertEqual(len(mcp.calls), 1, "the loop must have continued past the nudge")
+		self.assertEqual(agent.messages[1]["content"], "do the task")
+		self.assertEqual(agent.messages[-4], {"role": "user", "content": config.NUDGE_MESSAGE})
+		self.assertEqual(logger.data["nudges"], [{"turn": 1, "step": 1, "stopped_without_tool_after": False}])
+		self.assertTrue(logger.data["steps"][0]["nudged"])
+		self.assertFalse(logger.data["steps"][1]["nudged"])
+
+	async def test_task_mode_still_no_tool_call_after_the_nudge_stops_with_no_second_nudge(self) -> None:
+		llm = FakeLLM(reply("I would check the login page."), reply("Still just narrating."))
+		agent, mcp, logger = await make_agent(llm, FakeApprover(Decision(True)), task_mode=True)
+		self.assertEqual(await agent.run_turn("do the task"), "Still just narrating.")
+		self.assertEqual(mcp.calls, [], "no tool was ever actually used")
+		self.assertEqual(len(logger.data["nudges"]), 1, "exactly one nudge, never a second")
+		self.assertEqual(logger.data["nudges"][0]["stopped_without_tool_after"], True)
+
+	async def test_task_mode_tool_call_first_then_final_answer_is_not_nudged(self) -> None:
+		llm = FakeLLM(reply(calls=[tool_call("url_encode", {"content": "x"})]), reply("done, no nudge needed"))
+		agent, mcp, logger = await make_agent(llm, FakeApprover(Decision(True)), task_mode=True)
+		self.assertEqual(await agent.run_turn("do the task"), "done, no nudge needed")
+		self.assertEqual(len(mcp.calls), 1)
+		self.assertNotIn("nudges", logger.data)
+		self.assertFalse(any(step["nudged"] for step in logger.data["steps"]))
+
+	async def test_chat_mode_no_tool_call_is_never_nudged(self) -> None:
+		llm = FakeLLM(reply("Just an answer, no tool, and that is fine in chat."))
+		agent, mcp, logger = await make_agent(llm, FakeApprover(Decision(True)), task_mode=False)
+		self.assertEqual(await agent.run_turn("hi"), "Just an answer, no tool, and that is fine in chat.")
+		self.assertEqual(mcp.calls, [])
+		self.assertNotIn("nudges", logger.data)
+
+	async def test_a_model_that_never_uses_a_tool_terminates_after_the_one_nudge_not_a_loop(self) -> None:
+		"""Guards against the nudge itself becoming an infinite loop: it fires at most once."""
+		llm = FakeLLM(*(reply(f"narrating step {i}") for i in range(config.MAX_STEPS_PER_TURN)))
+		agent, mcp, logger = await make_agent(llm, FakeApprover(Decision(True)), task_mode=True)
+		output = await agent.run_turn("do the task")
+		self.assertEqual(output, "narrating step 1")  # the nudge consumes step 0; step 1's answer ends the run
+		self.assertEqual(mcp.calls, [])
+		self.assertEqual(len(logger.data["nudges"]), 1)
 
 
 if __name__ == "__main__":
