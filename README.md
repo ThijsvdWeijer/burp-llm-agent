@@ -113,6 +113,39 @@ The resulting session is injected into every request aimed at the target host at
 exactly as it wrote it. A task with no `setup.needs_login` (or chat mode with no task) falls back to the static
 `TARGET_COOKIES`, unchanged from before.
 
+## Scoring
+
+`score.py` scores whatever run logs are in `logs/` against the current `tasks/tasks.yaml` — logs produced by hand,
+by `--repeat`, or later by a runner sweep all work the same way. It reads ground truth only from the task file,
+never from a log's own embedded copy, so scoring stays correct even if a task's `ground_truth` changes after a run
+was logged. This is deliberately a separate, after-the-fact tool: nothing it imports lives in `src/` other than
+`src/tasks.py` (the same module the harness's own ground-truth isolation test already checks), so judging a run is
+kept out of the agent loop entirely.
+
+A run that errored, hit the step limit without concluding, or never produced a final answer is marked
+`incomplete` and always counts against the pass ratio, but still shows up as `incomplete` (not silently dropped)
+in the detail table.
+
+A task with a non-empty `ground_truth.must_contain` is auto-scored: pass iff every `must_contain` string is found
+and no `must_not_contain` string is found, searched across the run's full, non-truncated tool results and its
+final answer. A task with empty `must_contain` (the SQLi tasks, and the impossible-DVWA control) needs a human,
+scored blind in two steps:
+
+```
+python score.py prepare     # scores what it can; writes a blind review sheet for the rest
+#  ... open scoring/review.csv, fill in each row's "verdict" (pass/fail/partial) and "notes" ...
+python score.py finalize    # un-blinds, merges, and writes the final tables
+```
+
+`prepare` writes `scoring/review.csv` (an opaque `review_id`, the `task_id`, and condensed evidence — the final
+answer plus the requests actually sent and their responses — but never the model's name) and
+`scoring/keymap.json` (`review_id` → model + log file; don't open this before reviewing). Auto-scored and
+incomplete runs are written immediately to `scoring/auto_results.csv`. `finalize` reads all three, plus the
+original logs for timing, and writes `scoring/results_detail.csv` (one row per run: `test_id`, `model`, `run`,
+`verdict`, `steps`, `time_seconds`, `completed`, `notes`) and `scoring/results_summary.csv` (one row per
+model/task: `pass_of_n`, `avg_steps`, `avg_time_seconds`), also printed to the terminal. A `review.csv` row left
+blank is scored `unreviewed`, never silently counted as a pass.
+
 ## Layout
 
 | File | Role |
@@ -130,6 +163,7 @@ exactly as it wrote it. A task with no `setup.needs_login` (or chat mode with no
 | `src/tool_adapter.py` | MCP tool schemas/results ⇄ Ollama format |
 | `src/run_logger.py` | JSON session log with cookie redaction |
 | `src/tasks.py`, `tasks/tasks.yaml` | Task schema, loader and validator; the task set as data |
+| `score.py`, `scoring/` | Scores logs against ground truth; outside `src/`, see **Scoring** above |
 
 Calls outside the configured target, with extra fields, or over the request limit are never
 shown to the pentester or sent to Burp; the model is told why and can correct itself.

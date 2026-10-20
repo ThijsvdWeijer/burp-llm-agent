@@ -12,6 +12,13 @@ logs/
 !logs/.gitkeep
 test/
 
+# scoring/*.py (the scoring package) stays tracked; only its generated output is ignored.
+scoring/review.csv
+scoring/keymap.json
+scoring/auto_results.csv
+scoring/results_detail.csv
+scoring/results_summary.csv
+
 
 .vscode/
 .idea/

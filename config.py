@@ -117,6 +117,9 @@ REDACT_COOKIE_NAMES = ["PHPSESSID"]  # cookie names masked wherever they appear 
 # ──────────────────────────── Tasks (batch mode: python main.py --task ID) ────────────────────────────
 TASK_FILE = ROOT / "tasks" / "tasks.yaml"
 
+# ──────────────────────────── Scoring (score.py; see scoring/) ────────────────────────────
+SCORING_DIR = ROOT / "scoring"  # review.csv, keymap.json, auto_results.csv, results_*.csv
+
 # ──────────────────────────── Local overrides ────────────────────────────
 try:
 	from config_local import *  # noqa: F401,F403
