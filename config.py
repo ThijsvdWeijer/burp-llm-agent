@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent
 
 # ──────────────────────────── Model (Ollama) ────────────────────────────
 OLLAMA_URL = "http://127.0.0.1:11434"
-MODEL = "qwen3"  # dev laptop; swap for the larger model on the RTX 4090 machine
+MODEL = "qwen3:14b"  # dev laptop; swap for the larger model on the RTX 4090 machine
 TEMPERATURE = 0.0
 SEED = None  # int = repeatable sampling (with --repeat, run i uses SEED+i); None = random
 NUM_CTX = 16384  # context window in tokens. Ollama's default is small and SILENTLY drops the oldest
