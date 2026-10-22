@@ -113,6 +113,14 @@ The resulting session is injected into every request aimed at the target host at
 exactly as it wrote it. A task with no `setup.needs_login` (or chat mode with no task) falls back to the static
 `TARGET_COOKIES`, unchanged from before.
 
+**Login is verified, not just attempted.** A cookie alone proves nothing — DVWA sets a fresh, unauthenticated
+`PHPSESSID` on every anonymous visit to `login.php`, whether or not the login that follows actually succeeds. So
+after the login POST, one more GET goes to `config.DVWA_VERIFY_PATH` (default `/index.php`) with the resulting
+cookies. If that comes back redirected to `login.php`, or is itself the login page, the run **fails hard** with a
+clear error instead of continuing on a session that would get every real request bounced to the login page too.
+If this happens, check that the DVWA database has been created (`/setup.php` → "Create / Reset Database") and
+that `DVWA_USERNAME`/`DVWA_PASSWORD` are correct for that instance.
+
 ## Scoring
 
 `score.py` scores whatever run logs are in `logs/` against the current `tasks/tasks.yaml` — logs produced by hand,
@@ -174,7 +182,8 @@ A denied call returns your reason to the model.
 Each session writes `logs/<timestamp>_<chat|task-id>.json`: model, every step (new messages,
 model response, tool calls and results with approval outcome, timing, token counts), and the
 final output. Cookie values are redacted. A `dvwa_login` entry records whether an automatic
-login ran and at which security level, never the password or the full cookie value. In task
+login ran and was verified (`done`/`verified`) and at which security level, never the password
+or the full cookie value. In task
 mode (`--task`), a `nudges` entry records if and when the model was nudged (see below).
 
 In task mode only (`--task`), if the model gives a final answer without ever having used a tool,

@@ -37,6 +37,9 @@ TARGET_COOKIES: dict[str, str] = {}  # merged into requests to TARGET_HOST only;
 DVWA_LOGIN_PATH = "/login.php"
 DVWA_USERNAME = "admin"
 DVWA_PASSWORD = "password"  # never logged; override in config_local.py if your DVWA differs
+# After login, one GET here must return the real page, not login.php: this is how a session that
+# merely got a cookie (but never actually authenticated) is told apart from one that worked.
+DVWA_VERIFY_PATH = "/index.php"
 
 # ──────────────────────────── Agent limits ────────────────────────────
 MAX_STEPS_PER_TURN = 10  # model calls allowed per pentester message

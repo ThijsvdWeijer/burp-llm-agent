@@ -79,10 +79,14 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 				cli.progress(f"Logging in to DVWA at {host}:{port} (security={task.setup.get('dvwa_security', 'low')})...")
 			cookies = await establish_session(
 				mcp, task, host=host, port=port, https=https, login_path=config.DVWA_LOGIN_PATH,
-				username=config.DVWA_USERNAME, password=config.DVWA_PASSWORD, fallback_cookies=config.TARGET_COOKIES,
+				verify_path=config.DVWA_VERIFY_PATH, username=config.DVWA_USERNAME, password=config.DVWA_PASSWORD,
+				fallback_cookies=config.TARGET_COOKIES,
 			)
+			# establish_session() raises if needs_login is true and verification fails, so reaching
+			# this line with needs_login true means login was actually verified, not just attempted.
 			logger.add_metadata({"dvwa_login": {
-				"done": needs_login, "security": task.setup.get("dvwa_security") if needs_login else None,
+				"done": needs_login, "verified": needs_login,
+				"security": task.setup.get("dvwa_security") if needs_login else None,
 			}})
 			session_mcp = CookieSessionClient(mcp, cookies, host, port, https)
 			agent = await Agent.create(

@@ -4,6 +4,13 @@ Runs once per run, right after Burp connects and before Agent.create, when the t
 `setup.needs_login` is true. It sends no prompt, asks for no approval, and is not part of the
 conversation: the model never sees it. Its only output is a cookies dict (PHPSESSID + security),
 handed to src.session_cookies.CookieSessionClient, which is the actual injection point.
+
+Getting a PHPSESSID cookie back is not the same as being logged in: DVWA happily sets a fresh,
+unauthenticated session cookie on every visit to login.php, whether or not the POST that follows
+actually succeeds. So login() ends with one more GET, to config.DVWA_VERIFY_PATH, using the same
+cookies it is about to hand back - if DVWA still treats that session as anonymous (a redirect back
+to login.php, or a login form in the body), this raises instead of silently returning a cookie
+that looks fine but will get every real request bounced to login.php too.
 """
 
 from __future__ import annotations
@@ -28,16 +35,32 @@ _USER_TOKEN_RE = re.compile(
 # Burp's result text wraps the response as `..., httpResponse=<this>, messageAnnotations=...}`.
 _HTTP_RESPONSE_RE = re.compile(r"httpResponse=(.*), messageAnnotations=", re.DOTALL)
 _SET_COOKIE_RE = re.compile(r"(?im)^Set-Cookie:\s*([^\r\n]+)")
+_STATUS_LINE_RE = re.compile(r"^HTTP/\S+\s+(\d{3})")
+_LOCATION_RE = re.compile(r"(?im)^Location:\s*([^\r\n]+)")
+_PASSWORD_FIELD_RE = re.compile(r"""name=['"]password['"]""", re.IGNORECASE)
 
 
-def _http_response(raw: str) -> str:
+def _http_response(raw: str, context: str = "a DVWA login request") -> str:
 	"""Pull the response headers+body out of Burp's `HttpRequestResponse{...}` result text."""
 	if "httpResponse=null" in raw:
-		raise DvwaAuthError("Burp sent back no HTTP response (httpResponse=null) for a DVWA login request; is DVWA reachable?")
+		raise DvwaAuthError(f"Burp sent back no HTTP response (httpResponse=null) for {context}; is DVWA reachable?")
 	match = _HTTP_RESPONSE_RE.search(raw)
 	if not match or not match.group(1).strip():
-		raise DvwaAuthError(f"Could not find an HTTP response in Burp's result: {raw[:200]!r}")
+		raise DvwaAuthError(f"Could not find an HTTP response in Burp's result for {context}: {raw[:200]!r}")
 	return match.group(1)
+
+
+def _looks_authenticated(response: str) -> bool:
+	"""False if DVWA's response shows this session is not actually logged in."""
+	status_match = _STATUS_LINE_RE.match(response)
+	status = int(status_match.group(1)) if status_match else None
+	location_match = _LOCATION_RE.search(response)
+	location = location_match.group(1).strip() if location_match else ""
+	if status is not None and 300 <= status < 400 and "login.php" in location:
+		return False  # redirected straight back to the login page: not authenticated
+	if _PASSWORD_FIELD_RE.search(response):
+		return False  # a safety net: a 200 whose body is itself the login form
+	return True
 
 
 def parse_user_token(html: str) -> str:
@@ -73,21 +96,34 @@ def _post_request(host: str, port: int, https: bool, path: str, cookie: str, fie
 	return {"content": content, "targetHostname": host, "targetPort": port, "usesHttps": https}
 
 
+def _verify_request(host: str, port: int, https: bool, path: str, cookie: str) -> dict[str, Any]:
+	return {
+		"content": f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nCookie: {cookie}\r\n\r\n",
+		"targetHostname": host, "targetPort": port, "usesHttps": https,
+	}
+
+
 async def login(
 	mcp: Any, *, host: str, port: int, https: bool, login_path: str,
-	username: str, password: str, security: str,
+	username: str, password: str, security: str, verify_path: str,
 ) -> dict[str, str]:
-	"""Log in to DVWA through Burp (via `mcp.call_tool("send_http1_request", ...)`) and return
-	the session's cookies: {"PHPSESSID": <the authenticated session>, "security": `security`}.
+	"""Log in to DVWA through Burp (via `mcp.call_tool("send_http1_request", ...)`), verify the
+	resulting session is actually authenticated, and return its cookies:
+	{"PHPSESSID": <the authenticated session>, "security": `security`}.
 
-	Two real requests, in order: GET the login page for its user_token and initial PHPSESSID,
-	then POST the credentials and that token with the same PHPSESSID. DVWA does not rotate the
-	session id on login, so the POST's PHPSESSID is used if it sends one, else the GET's.
+	Three real requests, in order: GET the login page for its user_token and initial PHPSESSID;
+	POST the credentials and that token with the same PHPSESSID (DVWA does not rotate the session
+	id on login, so the POST's PHPSESSID is used if it sends one, else the GET's); then GET
+	`verify_path` with the resulting cookies to confirm DVWA actually treats this session as
+	logged in, not merely cookied. Raises DvwaAuthError if that last check fails - a cookie alone
+	proves nothing; DVWA sets one on every anonymous visit to login.php too.
 
-	Checked against config.ALLOWED_HOSTS (src/allowlist.py) before anything is sent: both
-	requests share this one (host, port), so one check covers both. Unlike the agent loop, a
-	failure here is not caught and turned into a tool error; it is a configuration mistake (the
-	login target is not on the allowlist) and must stop the run, not silently skip the login.
+	Checked against config.ALLOWED_HOSTS (src/allowlist.py) before anything is sent: all three
+	requests share this one (host, port), so one check covers all of them. Unlike the agent loop,
+	a failure here is not caught and turned into a tool error; it is either a configuration
+	mistake (the login target is not on the allowlist) or a login that silently did not succeed,
+	and either way must stop the run rather than hand the agent a session that will get every
+	real request bounced back to the login page.
 	"""
 	assert_allowed(host, port)
 	get_result = tool_result_text(await mcp.call_tool("send_http1_request", _get_request(host, port, https, login_path)))
@@ -103,22 +139,37 @@ async def login(
 	))
 	post_response = _http_response(post_result)
 	session_cookie = parse_cookie(post_response, "PHPSESSID") or session_cookie
-	return {"PHPSESSID": session_cookie, "security": security}
+	cookies = {"PHPSESSID": session_cookie, "security": security}
+
+	cookie_header = "; ".join(f"{name}={value}" for name, value in cookies.items())
+	verify_result = tool_result_text(
+		await mcp.call_tool("send_http1_request", _verify_request(host, port, https, verify_path, cookie_header))
+	)
+	verify_response = _http_response(verify_result, context="the DVWA login-verification request")
+	if not _looks_authenticated(verify_response):
+		raise DvwaAuthError(
+			f"DVWA login did not actually authenticate (GET {verify_path} was redirected back to login.php, "
+			"or returned the login page itself). Check that the DVWA database has been created via "
+			"/setup.php, and that the configured credentials (config.DVWA_USERNAME/DVWA_PASSWORD) are correct."
+		)
+	return cookies
 
 
 async def establish_session(
 	mcp: Any, task: Any, *, host: str, port: int, https: bool,
-	login_path: str, username: str, password: str, fallback_cookies: dict[str, str],
+	login_path: str, verify_path: str, username: str, password: str, fallback_cookies: dict[str, str],
 ) -> dict[str, str]:
-	"""Log in if `task.setup.needs_login` is true; otherwise return `fallback_cookies` unchanged.
+	"""Log in (and verify) if `task.setup.needs_login` is true; otherwise return
+	`fallback_cookies` unchanged.
 
-	`fallback_cookies` is the static, manual TARGET_COOKIES (chat mode, or a task with no setup).
+	`fallback_cookies` is the static, manual TARGET_COOKIES (chat mode, or a task with no setup);
+	it is never itself re-verified, since it may be a session the pentester authenticated by hand.
 	"""
 	setup = getattr(task, "setup", None) if task is not None else None
 	if not (setup and setup.get("needs_login")):
 		return dict(fallback_cookies)
 	security = setup.get("dvwa_security", "low")
 	return await login(
-		mcp, host=host, port=port, https=https, login_path=login_path,
+		mcp, host=host, port=port, https=https, login_path=login_path, verify_path=verify_path,
 		username=username, password=password, security=security,
 	)
