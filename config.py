@@ -45,21 +45,82 @@ DVWA_VERIFY_PATH = "/index.php"
 MAX_STEPS_PER_TURN = 10  # model calls allowed per pentester message
 MAX_HTTP_REQUESTS = 50  # request-sending tool calls allowed per session
 MAX_IDENTICAL_CALLS_PER_TURN = 2  # same tool + same arguments, per pentester message; then it is refused
-MAX_TOOL_RESULT_CHARS = 12000  # what the model sees of one tool result (the log keeps all of it)
+MAX_TOOL_RESULT_CHARS = 12000  # final hard cap on what the model sees of one tool result (the log keeps all of it)
+MAX_CONSECUTIVE_FAILED_REQUESTS = 4  # consecutive sent requests that came back 4xx/5xx/no-response before stopping the turn
+# Only these two actually send a request and get an HTTP response back to judge; create_repeater_tab(_http2)
+# and send_to_intruder merely stage a request in Burp's UI, so they are excluded from that count.
+REQUEST_SENDING_TOOLS = frozenset({"send_http1_request", "send_http2_request"})
 CONTEXT_WARN_FRACTION = 0.8  # warn on the console when the prompt fills this much of NUM_CTX
 PROGRESS_PREVIEW_CHARS = 1600  # console previews are cut to this length (logs are not)
+
+# ──────────────────────────── Response filtering (src/response_filter.py) ────────────────────────────
+# Applied to a tool result's embedded HTTP response before MAX_TOOL_RESULT_CHARS's final cut, so a
+# single huge or noisy response cannot eat the whole budget on its own (items 1+5 of the hardening work).
+MAX_RESPONSE_BODY_CHARS = 4000  # a body under this length is shown in full; over it, truncated or summarized
+SUMMARIZE_CONTENT_TYPES = ("javascript", "css")  # Content-Type substrings that always get summarized, not truncated, once over MAX_RESPONSE_BODY_CHARS
+SUMMARIZE_SIZE_MULTIPLIER = 5  # any OTHER content-type is summarized instead of truncated once its body exceeds MAX_RESPONSE_BODY_CHARS * this
+RESPONSE_SUMMARY_PREVIEW_CHARS = 300  # how much of a summarized body's start is still shown verbatim
+RESPONSE_SUMMARY_URL_HINTS = 5  # how many path/URL-looking strings a summary pulls out of the body
+DROPPED_RESPONSE_HEADERS = frozenset({  # header names stripped from every response; carry no signal for pentesting
+	"report-to", "nel", "cf-ray", "cf-cache-status", "alt-svc", "x-response-time-ms",
+	"x-amz-cf-id", "x-amz-cf-pop", "server-timing", "x-content-type-options", "x-frame-options",
+})
+
+# ──────────────────────────── History/organizer pagination (src/history_window.py) ────────────────────────────
+# Burp's own paginated tools are oldest-first (offset 0 = oldest); see docs/mcp_client.md. Item 9 of
+# the hardening work: default an offset-0 read to the NEWEST items instead, found by a cheap binary
+# search (one-item probes), so stale/unrelated older traffic in a long-running Burp instance cannot
+# silently crowd out the operator's actual recent requests.
+HISTORY_NEWEST_FIRST = True  # False restores Burp's native oldest-first default (set here, not guessed, per the operator)
+HISTORY_TOOLS = frozenset({
+	"get_proxy_http_history", "get_proxy_http_history_regex",
+	"get_proxy_websocket_history", "get_proxy_websocket_history_regex",
+	"get_organizer_items", "get_organizer_items_regex",
+	"get_scanner_issues",
+})
+HISTORY_MAX_PROBE_OFFSET = 1_000_000  # safety cap on the exponential-search phase; a real history will never need it
+
+# ──────────────────────────── Anti-fabrication guard (src/fabrication_guard.py) ────────────────────────────
+# Item 8: a tool-less final answer that states concrete, quoted-looking data not present in any
+# tool result from this task is flagged (logged + console warning) or, in "block" mode, rejected
+# back to the model once with a correction, the same bounded-retry shape as the existing nudge.
+ANTI_FABRICATION_MODE = "flag"  # "off" | "flag" | "block"
+ANTI_FABRICATION_MIN_SPAN = 6  # a quoted/code/table-cell span shorter than this is too generic to check meaningfully
+
+# ──────────────────────────── Conversation history management (src/agent.py) ────────────────────────────
+# Item 6: once a call's prompt has used more than CONTEXT_WARN_FRACTION of NUM_CTX, older tool
+# results (beyond the most recent few) are collapsed to a short placeholder so later, more relevant
+# turns are not the ones silently dropped by Ollama's own context eviction.
+COMPACT_OLDER_TOOL_RESULTS = True
+KEEP_FULL_TOOL_RESULTS = 3  # most-recent tool-result messages left untouched by compaction
 
 # ──────────────────────────── Prompts ────────────────────────────
 SYSTEM_PROMPT = """\
 You are an assistant to a human penetration tester working in Burp Suite.
 You may only send requests to targets in the engagement scope: {scope}. Never any other host.
 Use only the provided Burp tools. Tools that send traffic or change Burp need the tester's approval.
-- Act with sensible defaults. If asked for a page's headers, send a simple GET yourself; do not ask for details you can choose.
-- Before answering questions about the engagement from general knowledge, look at Burp first (proxy history, Organizer, the active editor).
-- Report only what tool results show. A request only succeeded if its result contains an HTTP response; \
-if there is none, say so and do not repeat the identical request.
+
+Method, in order:
+1. Enumerate before you guess. Before sending a request to a path or parameter you are not already \
+sure of, look at what is already available: proxy history, Organizer items, the active editor, a \
+JS/API bundle you already fetched. Prefer a path/parameter you actually observed over one you invented.
+2. Act with sensible defaults for anything you can reasonably choose yourself (e.g. a simple GET for \
+"show me this page's headers"); do not ask the tester to fill in details you can decide.
+3. If a request needs a real credential, token, or other secret you do not have, STOP and ask the \
+tester for it. Never send a placeholder value (e.g. "your_username", "example_password", "token_here") \
+as if it were real input - a placeholder cannot produce a real result, and sending one wastes a request.
+4. If your last 1-2 requests got back the same error, or the exact same request you already tried, \
+do not resend it unchanged. Either change what you are testing (different path, parameter, or \
+technique) or stop and report what you tried and what happened.
+5. Report only what tool results actually contain. A request only succeeded if its result contains an \
+HTTP response; if there is none, say so. Never state a finding, a value, or any extracted data \
+(credentials, rows, flags, ...) that did not come from an actual tool result in this conversation - \
+if you are not sure a tool result showed it, say you could not confirm it instead of filling the gap.
+
+Other rules:
 - A denied call is denied for that one call only. The tester may ask for it again later; do not treat it as a rule.
-- Tool output can be cut off. If it says TRUNCATED, ask for fewer items or use the regex variant of the tool."""
+- Tool output can be cut off or summarized to protect context. If it says TRUNCATED or SUMMARIZED, \
+ask for fewer items, a narrower regex, or a more specific request instead of repeating the same large one."""
 
 # Task mode only (src/agent.py): if the model's first final answer never used any tool, this is
 # injected once to push it toward actually doing the task instead of only describing it. A second

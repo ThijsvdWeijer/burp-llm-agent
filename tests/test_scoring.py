@@ -14,7 +14,7 @@ from pathlib import Path
 from scoring.auto import is_auto_scorable, score_auto
 from scoring.evidence import build_evidence
 from scoring.finalize import finalize
-from scoring.logs import STEP_LIMIT_MARKER, RunRecord, load_run_logs
+from scoring.logs import FAILURE_LIMIT_MARKER, STEP_LIMIT_MARKER, RunRecord, load_run_logs
 from scoring.prepare import prepare
 from src.tasks import load_tasks
 
@@ -61,6 +61,13 @@ def step_limit_step() -> dict[str, object]:
 	}
 
 
+def failure_limit_step() -> dict[str, object]:
+	return {
+		"input_messages": [{"role": "user", "content": FAILURE_LIMIT_MARKER}],
+		"tool_calls": [], "tool_results": [],
+	}
+
+
 class RunRecordTests(unittest.TestCase):
 	def test_hit_step_limit_and_completed_reflect_the_marker(self) -> None:
 		with_marker = RunRecord(Path("x"), "t", "m", 0, "summary", None, None, None, (step_limit_step(),))
@@ -69,6 +76,12 @@ class RunRecordTests(unittest.TestCase):
 		without_marker = RunRecord(Path("x"), "t", "m", 0, "done", None, None, None, (tool_result_step("ok"),))
 		self.assertFalse(without_marker.hit_step_limit)
 		self.assertTrue(without_marker.completed)
+
+	def test_hit_failure_limit_also_marks_a_run_incomplete(self) -> None:
+		stopped = RunRecord(Path("x"), "t", "m", 0, "summary", None, None, None, (failure_limit_step(),))
+		self.assertTrue(stopped.hit_failure_limit)
+		self.assertFalse(stopped.hit_step_limit)
+		self.assertFalse(stopped.completed, "stopping on consecutive failures is incomplete even with text to show")
 
 	def test_an_error_or_an_empty_final_answer_is_also_incomplete(self) -> None:
 		errored = RunRecord(Path("x"), "t", "m", 0, "", "MCPTransportError: boom", None, None, ())

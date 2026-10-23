@@ -18,6 +18,9 @@ from typing import Any
 # Finding it is how an "incomplete" run (ran out of steps without truly concluding) is detected
 # without a dedicated log field - the agent loop is out of scope for this feature.
 STEP_LIMIT_MARKER = "Step limit reached. Without calling any tools, summarise what you found and what is still open."
+# Same idea, for src/agent.py's other forced wrap-up: too many consecutive failed requests.
+FAILURE_LIMIT_MARKER = "Too many consecutive failed requests without progress. Without calling any tools, " \
+	"summarise what you found and what is still open."
 
 
 @dataclass(frozen=True)
@@ -37,8 +40,16 @@ class RunRecord:
 	@property
 	def hit_step_limit(self) -> bool:
 		"""True if this run's wrap-up wording shows it ran out of steps rather than concluding."""
+		return self._hit_marker(STEP_LIMIT_MARKER)
+
+	@property
+	def hit_failure_limit(self) -> bool:
+		"""True if this run's wrap-up wording shows it was stopped on consecutive failed requests."""
+		return self._hit_marker(FAILURE_LIMIT_MARKER)
+
+	def _hit_marker(self, marker: str) -> bool:
 		return any(
-			STEP_LIMIT_MARKER in str(message.get("content", ""))
+			marker in str(message.get("content", ""))
 			for step in self.steps
 			for message in step.get("input_messages", []) or []
 			if isinstance(message, dict)
@@ -46,8 +57,10 @@ class RunRecord:
 
 	@property
 	def completed(self) -> bool:
-		"""False ("incomplete") if the run errored, ran out of steps, or never answered at all."""
-		return not (self.error or self.hit_step_limit or not (self.final_output or "").strip())
+		"""False ("incomplete") if the run errored, was force-stopped, or never answered at all."""
+		return not (
+			self.error or self.hit_step_limit or self.hit_failure_limit or not (self.final_output or "").strip()
+		)
 
 	@property
 	def step_count(self) -> int:
