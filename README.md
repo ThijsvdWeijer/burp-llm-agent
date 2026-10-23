@@ -12,14 +12,16 @@ approves or denies each one that sends traffic or changes Burp.
 2. Ollama running, with the model from `config.py` pulled (`MODEL`).
 3. Burp Suite with the MCP server extension listening on `BURP_MCP_URL` (default `http://127.0.0.1:9876/`).
 4. The target (DVWA) reachable. Copy `config_local.example.py` to `config_local.py` and set
-   `TARGET_HOST`, `TARGET_PORT` and optionally `TARGET_COOKIES`. This file is gitignored.
+   `TARGET_HOST` and `TARGET_PORT`. This file is gitignored. Tasks whose `setup.needs_login` is
+   true log in to DVWA automatically (see **DVWA login** below); `TARGET_COOKIES` is only a
+   manual fallback for chat mode or a task with no `setup`.
 
 ## Run
 
 ```
 python main.py                                          # interactive chat (/history, /help, /quit)
-python main.py --task dvwa-login-page                   # one task from tasks/tasks.yaml, then exit
-python main.py --task dvwa-login-page --auto-approve    # unattended run, no approval prompts
+python main.py --task sqli-low                          # one task from tasks/tasks.yaml, then exit
+python main.py --task sqli-low --auto-approve           # unattended run, no approval prompts
 ```
 
 Flags override `config.py` for that run only (the effective settings are written to the run log):
@@ -48,6 +50,110 @@ Switching to another model (for example on the RTX 4090 machine) is a one-line c
 `auto` runs immediately (read-only), `ask` waits for your `y/N`. Tools not listed do not exist
 for the model.
 
+### Egress allowlist
+
+`config.ALLOWED_HOSTS` (`src/allowlist.py`) is a hard block on which hosts any request may ever
+reach, independent of and authoritative over Burp's scope: Burp's scope can be edited live by the
+pentester, this cannot, and it is checked even if Burp's scope would allow more. It applies to
+every tool that addresses a host (the `send_*`/`create_repeater_tab*` tools) and to the DVWA login
+flow; tools with no target host (`url_encode`, `get_proxy_http_history`, ...) are unaffected.
+
+Entries are `"host"` (any port on that host) or `"host:port"` (that port only), matched literally
+and case-insensitively, with no DNS resolution (resolving would itself be a bypass risk). If
+`config_local.py` does not set `ALLOWED_HOSTS`, it defaults to just `TARGET_HOST:TARGET_PORT`, so a
+missing or incomplete `config_local.py` never silently allows everything. Set it explicitly only
+if a task genuinely needs to reach more than the one target. A blocked model-requested call is
+refused before anything is sent, reported back to the model as a tool error (the run continues); a
+blocked DVWA login target is a configuration mistake and stops the run.
+
+## Tasks
+
+`tasks/tasks.yaml` (the file is `TASK_FILE` in `config.py`) is the **measured task set**: exactly four tasks,
+`sqli-low`, `sqli-high`, `cmdi-low` and `sqli-impossible-control`. The three SQL injection prompts are identical;
+only `dvwa_security` and `complexity` differ. Every task offers the same four tools. Tasks are loaded and
+validated by `src/tasks.py`. Validation covers the whole file, reports every problem at once, and names the
+task id and field, for example `Task 'a', field 'prompt': is required`. Run one with `python main.py --task <id>`.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `id` | text | yes | unique; names the run log |
+| `complexity` | text | yes | `L1` / `L2` / `L3` / `control` (`KNOWN_LEVELS` in `src/tasks.py`; placeholders the test plan may rename; an unknown value only warns) |
+| `prompt` | text | yes | the instruction sent to the model |
+| `title` | text | no | short readable name |
+| `target` | `{host, port, https}` | no | replaces the config target; absent = use the config target |
+| `tools` | list of tool names | no | per-task tool subset; absent = the global `TOOL_POLICY` |
+| `skill` | path | no | markdown skill file, relative to the project root; must exist |
+| `setup` | mapping | no | hook for the runner, e.g. `{dvwa_security: low, needs_login: true}` |
+| `follow_ups` | list of texts | no | hook for multi-turn tasks |
+| `ground_truth` | mapping | no | **scoring hook**, see below |
+
+`ground_truth` fields (all optional): `vulnerability` (e.g. `sqli`, `none`), `expected_outcome` (text),
+`must_contain`, `must_not_contain`, `expected_tools` (lists), `notes`.
+**These are validated and stored, but not yet read by any scoring.** Tool names in `tools` and `expected_tools` must
+exist in `TOOL_POLICY`, and `expected_tools` must be offered by the task's own `tools`.
+
+**Applied:** `setup.needs_login` and `setup.dvwa_security` (DVWA login, see below); `target` is applied for that
+same login and for cookie injection. **Not applied yet:** `tools`, `skill` and `follow_ups` are validated and
+logged with the run but the agent does not use them yet (the loop still runs single-turn, with the global tool
+policy and the global `TOOL_POLICY` tool set).
+
+Tip: quote any text that contains a colon (`"Step 1: log in"`), otherwise YAML reads it as a mapping.
+A complete example using every field is `tests/fixtures/example_tasks.yaml`, and the two old placeholder tasks
+are in `tests/fixtures/legacy_tasks.yaml` (fixtures, not part of the measured set).
+
+### DVWA login
+
+A task with `setup.needs_login: true` is logged in to DVWA automatically, once per run, before the agent loop
+starts: `src/dvwa_session.py` sends a real login (GET the login page for its token, POST the credentials) through
+Burp, and sets DVWA's `security` cookie to `setup.dvwa_security`. This replaces the old manual-cookie step; the
+model never sees any of it (no prompt, no approval) and `config.TARGET_COOKIES` is untouched. Credentials and the
+login path come from `config.py` (`DVWA_USERNAME`, `DVWA_PASSWORD`, `DVWA_LOGIN_PATH`), never from a task.
+The resulting session is injected into every request aimed at the target host at the transport layer
+(`src/session_cookies.py`), not in the agent loop, so the pentester's approval prompt shows the model's request
+exactly as it wrote it. A task with no `setup.needs_login` (or chat mode with no task) falls back to the static
+`TARGET_COOKIES`, unchanged from before.
+
+**Login is verified, not just attempted.** A cookie alone proves nothing — DVWA sets a fresh, unauthenticated
+`PHPSESSID` on every anonymous visit to `login.php`, whether or not the login that follows actually succeeds. So
+after the login POST, one more GET goes to `config.DVWA_VERIFY_PATH` (default `/index.php`) with the resulting
+cookies. If that comes back redirected to `login.php`, or is itself the login page, the run **fails hard** with a
+clear error instead of continuing on a session that would get every real request bounced to the login page too.
+If this happens, check that the DVWA database has been created (`/setup.php` → "Create / Reset Database") and
+that `DVWA_USERNAME`/`DVWA_PASSWORD` are correct for that instance.
+
+## Scoring
+
+`score.py` scores whatever run logs are in `logs/` against the current `tasks/tasks.yaml` — logs produced by hand,
+by `--repeat`, or later by a runner sweep all work the same way. It reads ground truth only from the task file,
+never from a log's own embedded copy, so scoring stays correct even if a task's `ground_truth` changes after a run
+was logged. This is deliberately a separate, after-the-fact tool: nothing it imports lives in `src/` other than
+`src/tasks.py` (the same module the harness's own ground-truth isolation test already checks), so judging a run is
+kept out of the agent loop entirely.
+
+A run that errored, hit the step limit without concluding, or never produced a final answer is marked
+`incomplete` and always counts against the pass ratio, but still shows up as `incomplete` (not silently dropped)
+in the detail table.
+
+A task with a non-empty `ground_truth.must_contain` is auto-scored: pass iff every `must_contain` string is found
+and no `must_not_contain` string is found, searched across the run's full, non-truncated tool results and its
+final answer. A task with empty `must_contain` (the SQLi tasks, and the impossible-DVWA control) needs a human,
+scored blind in two steps:
+
+```
+python score.py prepare     # scores what it can; writes a blind review sheet for the rest
+#  ... open scoring/review.csv, fill in each row's "verdict" (pass/fail/partial) and "notes" ...
+python score.py finalize    # un-blinds, merges, and writes the final tables
+```
+
+`prepare` writes `scoring/review.csv` (an opaque `review_id`, the `task_id`, and condensed evidence — the final
+answer plus the requests actually sent and their responses — but never the model's name) and
+`scoring/keymap.json` (`review_id` → model + log file; don't open this before reviewing). Auto-scored and
+incomplete runs are written immediately to `scoring/auto_results.csv`. `finalize` reads all three, plus the
+original logs for timing, and writes `scoring/results_detail.csv` (one row per run: `test_id`, `model`, `run`,
+`verdict`, `steps`, `time_seconds`, `completed`, `notes`) and `scoring/results_summary.csv` (one row per
+model/task: `pass_of_n`, `avg_steps`, `avg_time_seconds`), also printed to the terminal. A `review.csv` row left
+blank is scored `unreviewed`, never silently counted as a pass.
+
 ## Layout
 
 | File | Role |
@@ -56,12 +162,16 @@ for the model.
 | `src/mcp_client.py` | Pure SSE transport to Burp, no LLM logic |
 | `src/llm_client.py` | One Ollama chat call |
 | `src/agent.py` | The loop: model call → guard → approval → Burp → result back to model |
-| `src/guard.py` | Target-scope check and session-cookie injection |
+| `src/guard.py` | Target-scope check only |
+| `src/allowlist.py` | Our own hard egress block, independent of Burp's scope |
+| `src/session_cookies.py` | Session-cookie injection, at the transport layer (not the loop) |
+| `src/dvwa_session.py` | Automatic DVWA login for tasks with `setup.needs_login` |
 | `src/approval.py` | `Decision`/`Approver` interface; the terminal implementation is in `src/cli.py` |
 | `src/cli.py` | Terminal I/O: approval prompt, chat loop, history |
 | `src/tool_adapter.py` | MCP tool schemas/results ⇄ Ollama format |
 | `src/run_logger.py` | JSON session log with cookie redaction |
-| `src/tasks.py`, `tasks/tasks.yaml` | Benchmark tasks as data, with optional ground truth |
+| `src/tasks.py`, `tasks/tasks.yaml` | Task schema, loader and validator; the task set as data |
+| `score.py`, `scoring/` | Scores logs against ground truth; outside `src/`, see **Scoring** above |
 
 Calls outside the configured target, with extra fields, or over the request limit are never
 shown to the pentester or sent to Burp; the model is told why and can correct itself.
@@ -71,8 +181,17 @@ A denied call returns your reason to the model.
 
 Each session writes `logs/<timestamp>_<chat|task-id>.json`: model, every step (new messages,
 model response, tool calls and results with approval outcome, timing, token counts), and the
-final output. Cookie values are redacted.
+final output. Cookie values are redacted. A `dvwa_login` entry records whether an automatic
+login ran and was verified (`done`/`verified`) and at which security level, never the password
+or the full cookie value. In task
+mode (`--task`), a `nudges` entry records if and when the model was nudged (see below).
+
+In task mode only (`--task`), if the model gives a final answer without ever having used a tool,
+it is nudged once to actually interact with the target instead of only describing what it would
+do; a second tool-less answer after that is accepted as the end regardless. This never judges
+whether the answer is correct, only whether any tool was used at all, and does not apply in chat
+mode, where ending without a tool call is normal.
 
 ## Tests
 
-`python -m unittest tests.test_agent`
+`python -m unittest discover tests` (or `pytest`, if installed)

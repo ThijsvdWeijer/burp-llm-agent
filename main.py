@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import asdict
 
 import config
 from src import cli
 from src.agent import Agent
 from src.approval import Approver, AutoApprover
+from src.dvwa_session import establish_session
 from src.llm_client import LLMError, OllamaChatClient
 from src.mcp_client import BurpMCPClient, MCPTransportError, exception_messages
 from src.run_logger import RunLogger
+from src.session_cookies import CookieSessionClient
 from src.tasks import Task, load_task
 
 INTERRUPTED = 130  # exit code of a run stopped with Ctrl-C
@@ -38,6 +41,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 	return args
 
 
+def _resolve_target(task: Task | None) -> tuple[str, int, bool]:
+	"""The host/port/https for login and cookie injection: the task's override, else config."""
+	if task and task.target:
+		return task.target.host, task.target.port, task.target.https
+	return config.TARGET_HOST, config.TARGET_PORT, config.TARGET_HTTPS
+
+
 def make_llm(args: argparse.Namespace, run_index: int = 0) -> OllamaChatClient:
 	"""Build the model client: a flag wins over the config.py value."""
 	seed = args.seed if args.seed is not None else config.SEED
@@ -57,13 +67,31 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 	logger = RunLogger(config.LOG_DIR, task.id if task else "chat", llm.model)
 	logger.add_metadata({"llm": llm.describe(), "run_index": run_index})
 	if task:
-		logger.add_metadata({"prompt": task.prompt, "ground_truth": task.ground_truth})
+		logger.add_metadata({"prompt": task.prompt, "task": asdict(task)})
 	approver: Approver = AutoApprover() if args.auto_approve else cli.CliApprover()
 	output = error = None
 	code = 0
 	try:
 		async with BurpMCPClient(config.BURP_MCP_URL, config.BURP_SSE_READ_TIMEOUT).connect() as mcp:
-			agent = await Agent.create(llm, mcp, approver, logger, notify=cli.progress, on_token=cli.stream_token)
+			host, port, https = _resolve_target(task)
+			needs_login = bool(task and task.setup and task.setup.get("needs_login"))
+			if needs_login:
+				cli.progress(f"Logging in to DVWA at {host}:{port} (security={task.setup.get('dvwa_security', 'low')})...")
+			cookies = await establish_session(
+				mcp, task, host=host, port=port, https=https, login_path=config.DVWA_LOGIN_PATH,
+				verify_path=config.DVWA_VERIFY_PATH, username=config.DVWA_USERNAME, password=config.DVWA_PASSWORD,
+				fallback_cookies=config.TARGET_COOKIES,
+			)
+			# establish_session() raises if needs_login is true and verification fails, so reaching
+			# this line with needs_login true means login was actually verified, not just attempted.
+			logger.add_metadata({"dvwa_login": {
+				"done": needs_login, "verified": needs_login,
+				"security": task.setup.get("dvwa_security") if needs_login else None,
+			}})
+			session_mcp = CookieSessionClient(mcp, cookies, host, port, https)
+			agent = await Agent.create(
+				llm, session_mcp, approver, logger, notify=cli.progress, on_token=cli.stream_token, task_mode=task is not None,
+			)
 			if task:
 				print(f"\n=== {task.id} with {llm.model} (run {run_index + 1}/{args.repeat}) ===")
 				output = await agent.run_turn(task.prompt)  # streamed to the console as it is written
@@ -81,8 +109,6 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 async def async_main(args: argparse.Namespace) -> int:
 	"""Run the chat, or the task args.repeat times; stop early when interrupted."""
 	task = load_task(config.TASK_FILE, args.task) if args.task else None
-	if task and task.target != config.TARGET_NAME:
-		raise SystemExit(f"Task target {task.target!r} does not match configured target {config.TARGET_NAME!r}")
 	try:
 		await BurpMCPClient(config.BURP_MCP_URL, config.BURP_SSE_READ_TIMEOUT).check()
 		await make_llm(args).check()

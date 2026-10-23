@@ -21,12 +21,10 @@ EMPTY_ANSWER_HINT = (
 	"fewer tools in config.TOOL_POLICY, or rephrase."
 )
 
-# Targets are untrusted: a response can carry ANSI escapes that clear the screen or hide text.
-# Strip every control character except tab and newline from anything printed (ESC is 0x1b).
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _state = SimpleNamespace(
-	prompting=False,  # waiting on the pentester at an approval prompt
-	mid_line=False,  # streamed model text is on the current line
+	prompting=False, 
+	mid_line=False,  
 )
 
 
@@ -54,7 +52,7 @@ class CliApprover:
 
 	async def review(self, name: str, arguments: dict[str, Any]) -> Decision:
 		print(f"\n--- Model wants to run: {name} ---")
-		for key, value in arguments.items():  # shown in full: nothing may be hidden at approval time
+		for key, value in arguments.items():  
 			text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 			if "\n" in safe(text):
 				print(f"{safe(key)}:\n" + "\n".join("    " + line for line in safe(text).split("\n")))
@@ -99,7 +97,7 @@ async def _run_turn(agent: Agent, text: str) -> str | None:
 
 	try:
 		loop.add_signal_handler(signal.SIGINT, on_interrupt)
-	except NotImplementedError:  # platforms without loop signal handlers: no per-turn cancel
+	except NotImplementedError:  
 		pass
 	try:
 		return await task
