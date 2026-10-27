@@ -18,6 +18,7 @@ from src.llm_client import LLMError, OllamaChatClient
 from src.mcp_client import BurpMCPClient
 from src.response_filter import filter_tool_result_text, response_status, strip_noise_headers_anywhere
 from src.scope import Scope, ScopeError, load_scope
+from src.session_cookies import CookieInjectionError
 from src.run_logger import RunLogger, json_safe, redact_secrets
 from src.tool_adapter import select_enabled_tools, to_ollama_tool, tool_result_text
 
@@ -288,7 +289,17 @@ class Agent:
 		# self.mcp may be a session-cookie-injecting wrapper (src/session_cookies.py): the model's
 		# call is approved exactly as it wrote it (send_arguments differs only in offset, never in
 		# what it targets or sends), and any session cookie is added beyond this point.
-		text = tool_result_text(await self.mcp.call_tool(name, send_arguments))
+		try:
+			text = tool_result_text(await self.mcp.call_tool(name, send_arguments))
+		except CookieInjectionError as error:
+			# The model wrote a raw request the cookie injector couldn't parse (most often: no blank
+			# line between headers and body). Nothing was sent. Reject it back to the model the same
+			# way a GuardError/ScopeError would be, instead of letting this crash the whole run.
+			if name in config.SCOPED_TOOLS:
+				self.request_count -= 1
+			return self._reply(step, name, "rejected", (
+				f"ERROR: {error} Check that the raw request ends its headers with a blank line "
+				"(\\r\\n\\r\\n) before the body, even if the body is empty."), started)
 		if window_info:
 			text = (
 				f"[HISTORY_NEWEST_FIRST: showing the newest {window_info['requested_count']} of "

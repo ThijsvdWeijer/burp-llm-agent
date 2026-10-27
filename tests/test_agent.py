@@ -729,6 +729,22 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
 		self.assertTrue(tool_messages[0]["content"].startswith("[compacted:"), "the first (now older) result should be collapsed")
 		self.assertIn("marker-body", tool_messages[1]["content"], "the one added after compaction ran must stay full")
 
+	async def test_a_malformed_raw_request_is_rejected_to_the_model_not_a_run_crash(self) -> None:
+		"""A request with no blank line after its headers can't be cookie-injected
+		(src/session_cookies.py:CookieInjectionError); this must end the call, not the whole run."""
+		approver = FakeApprover(Decision(True))
+		no_blank_line = {**http1(), "content": f"GET /x HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n"}
+		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", no_blank_line)]), reply("fixed it"))
+		agent, mcp, logger = await make_agent(llm, approver)
+		before = agent.request_count
+		answer = await agent.run_turn("go")
+		self.assertEqual(answer, "fixed it")
+		self.assertEqual(mcp.calls, [], "never reached Burp")
+		self.assertEqual(agent.request_count, before, "a call that never sent must not count against the request limit")
+		result = logger.data["steps"][0]["tool_results"][0]
+		self.assertEqual(result["approval"], "rejected")
+		self.assertIn("blank line", result["result"])
+
 	async def test_an_answer_grounded_in_an_actual_tool_result_is_not_flagged(self) -> None:
 		llm = FakeLLM(
 			reply(calls=[tool_call("send_http1_request", http1())]),
