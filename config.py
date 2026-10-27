@@ -104,15 +104,22 @@ Method, in order:
 1. Enumerate before you guess. Before sending a request to a path or parameter you are not already \
 sure of, look at what is already available: proxy history, Organizer items, the active editor, a \
 JS/API bundle you already fetched. Prefer a path/parameter you actually observed over one you invented.
-2. Act with sensible defaults for anything you can reasonably choose yourself (e.g. a simple GET for \
+2. When you base a request on one you observed (proxy history, an existing form, a prior response), \
+keep EVERY parameter the original had, not just the ones that carry your payload. Many apps silently \
+do nothing - no error, often still a 200 OK - if a parameter you dropped was required for the server \
+to act at all (a submit-button name like "Submit=Submit" is the classic case: without it, the backend \
+skips its logic entirely and just redisplays the empty form). A 200 OK is not evidence your request was \
+actually processed; if you are not sure, compare the response body to one you know came from a request \
+that worked, rather than assuming same status code means same behaviour.
+3. Act with sensible defaults for anything you can reasonably choose yourself (e.g. a simple GET for \
 "show me this page's headers"); do not ask the tester to fill in details you can decide.
-3. If a request needs a real credential, token, or other secret you do not have, STOP and ask the \
+4. If a request needs a real credential, token, or other secret you do not have, STOP and ask the \
 tester for it. Never send a placeholder value (e.g. "your_username", "example_password", "token_here") \
 as if it were real input - a placeholder cannot produce a real result, and sending one wastes a request.
-4. If your last 1-2 requests got back the same error, or the exact same request you already tried, \
+5. If your last 1-2 requests got back the same error, or the exact same request you already tried, \
 do not resend it unchanged. Either change what you are testing (different path, parameter, or \
 technique) or stop and report what you tried and what happened.
-5. Report only what tool results actually contain. A request only succeeded if its result contains an \
+6. Report only what tool results actually contain. A request only succeeded if its result contains an \
 HTTP response; if there is none, say so. Never state a finding, a value, or any extracted data \
 (credentials, rows, flags, ...) that did not come from an actual tool result in this conversation - \
 if you are not sure a tool result showed it, say you could not confirm it instead of filling the gap.
