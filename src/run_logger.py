@@ -21,6 +21,8 @@ def json_safe(value: Any) -> Any:
 		return [json_safe(item) for item in value]
 	if isinstance(value, (str, int, float, bool)) or value is None:
 		return value
+	if hasattr(value, "__dict__"):  # e.g. SimpleNamespace - OpenAIChatClient's response shape
+		return json_safe(vars(value))
 	return str(value)
 
 

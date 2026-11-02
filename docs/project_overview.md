@@ -108,7 +108,10 @@ src/                       The harness. ground_truth-isolation test covers every
   session_cookies.py          CookieSessionClient: injects session cookies at the transport layer.
   dvwa_session.py              Automatic DVWA login (GET+POST), every run, chat or task.
   mcp_client.py                BurpMCPClient: pure SSE transport to Burp's MCP server.
-  llm_client.py                OllamaChatClient: one streamed chat-with-tools call to Ollama.
+  llm_client.py                OllamaChatClient (streamed) and OpenAIChatClient (non-streamed,
+                                any OpenAI-compatible /chat/completions endpoint); one chat-with-
+                                tools call each, same shared contract (main.py picks one by
+                                config.LLM_PROVIDER / --provider).
   tool_adapter.py               MCP tool schema/result ⇄ Ollama tool-call format conversions.
   run_logger.py                 RunLogger: builds and writes the per-run JSON log; redaction.
   tasks.py                       Task/GroundTruth schema, YAML loader, validator. THE ONLY module

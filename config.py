@@ -9,12 +9,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
-# ──────────────────────────── Model (Ollama) ────────────────────────────
-OLLAMA_URL = "http://127.0.0.1:11435"
+# ──────────────────────────── Model ────────────────────────────
+LLM_PROVIDER = "ollama"  # "ollama" | "openai" (any OpenAI-compatible /chat/completions endpoint); --provider overrides
 MODEL = "qwen3.8:27b"
 SEED = None
+
+# ──────────────────────────── Model (Ollama provider) ────────────────────────────
+OLLAMA_URL = "http://127.0.0.1:11435"
 NUM_CTX = 65536
 DISABLE_THINKING = True
+
+# ──────────────────────────── Model (OpenAI-compatible provider) ────────────────────────────
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENAI_API_KEY = ""  # real key belongs in config_local.py (gitignored); never commit one
+MAX_OUTPUT_TOKENS = 8192  # cap on the model's reply; keep well under the endpoint's real context window
 
 # ──────────────────────────── Burp MCP server ────────────────────────────
 BURP_MCP_URL = "http://127.0.0.1:9876/"

@@ -11,7 +11,7 @@ from src import cli
 from src.agent import Agent
 from src.approval import Approver, AutoApprover
 from src.dvwa_session import desired_security, establish_session
-from src.llm_client import LLMError, OllamaChatClient
+from src.llm_client import LLMError, OllamaChatClient, OpenAIChatClient
 from src.mcp_client import BurpMCPClient, MCPTransportError, exception_messages
 from src.run_logger import RunLogger
 from src.session_cookies import CookieSessionClient
@@ -26,8 +26,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 	parser.add_argument("--task", help="run this task id from the task file and exit (default: interactive chat)")
 	parser.add_argument("--repeat", type=int, default=1, help="run the task N times, each with its own log (needs --task)")
 	parser.add_argument("--auto-approve", action="store_true", help="approve every 'ask' tool call (benchmark runs only)")
-	parser.add_argument("--model", help="Ollama model, exactly as `ollama list` shows it (default: config.MODEL)")
-	parser.add_argument("--ollama-url", help="Ollama server, e.g. http://gpu-box:11434 (default: config.OLLAMA_URL)")
+	parser.add_argument("--provider", choices=["ollama", "openai"], help="model provider (default: config.LLM_PROVIDER)")
+	parser.add_argument("--model", help="model name, exactly as the provider lists it (default: config.MODEL)")
+	parser.add_argument("--ollama-url", help="Ollama server, e.g. http://gpu-box:11434 (default: config.OLLAMA_URL; ollama provider only)")
 	parser.add_argument("--temperature", type=float, help="sampling temperature; 0 = always the likeliest token (default: 0.0)")
 	parser.add_argument("--num-ctx", type=int, help="context window in tokens (default: config.NUM_CTX)")
 	parser.add_argument("--seed", type=int, help="sampling seed; run i of --repeat uses seed+i (default: config.SEED)")
@@ -48,16 +49,32 @@ def _resolve_target(task: Task | None) -> tuple[str, int, bool]:
 	return config.TARGET_HOST, config.TARGET_PORT, config.TARGET_HTTPS
 
 
-def make_llm(args: argparse.Namespace, run_index: int = 0) -> OllamaChatClient:
-	"""Build the model client: a flag wins over the config.py value."""
+def make_llm(args: argparse.Namespace, run_index: int = 0) -> OllamaChatClient | OpenAIChatClient:
+	"""Build the model client: a flag wins over the config.py value. The provider changes which
+	client this returns; everything downstream (Agent, the loop, logging) only ever uses the
+	shared contract (.model, .num_ctx, .describe(), .check(), .chat()), so it never has to know.
+	"""
 	seed = args.seed if args.seed is not None else config.SEED
+	effective_seed = None if seed is None else seed + run_index
+	temperature = DEFAULT_TEMPERATURE if args.temperature is None else args.temperature
+	model = args.model or config.MODEL
+	num_ctx = args.num_ctx or config.NUM_CTX
+	provider = args.provider or config.LLM_PROVIDER
+	if provider not in ("ollama", "openai"):
+		raise ValueError(f"config.LLM_PROVIDER must be 'ollama' or 'openai', not {provider!r}")
+	if provider == "openai":
+		return OpenAIChatClient(
+			base_url=config.OPENAI_BASE_URL, api_key=config.OPENAI_API_KEY, model=model,
+			temperature=temperature, max_output_tokens=config.MAX_OUTPUT_TOKENS, num_ctx=num_ctx,
+			seed=effective_seed,
+		)
 	return OllamaChatClient(
 		url=args.ollama_url or config.OLLAMA_URL,
-		model=args.model or config.MODEL,
-		temperature=DEFAULT_TEMPERATURE if args.temperature is None else args.temperature,
-		num_ctx=args.num_ctx or config.NUM_CTX,
+		model=model,
+		temperature=temperature,
+		num_ctx=num_ctx,
 		disable_thinking=config.DISABLE_THINKING,
-		seed=None if seed is None else seed + run_index,
+		seed=effective_seed,
 	)
 
 

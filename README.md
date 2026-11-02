@@ -28,8 +28,9 @@ Flags override `config.py` for that run only (the effective settings are written
 
 | Flag | Meaning |
 |---|---|
-| `--model NAME` | Ollama model, exactly as `ollama list` shows it (pull it first with `ollama pull`) |
-| `--ollama-url URL` | Ollama server, e.g. `http://gpu-box:11434` for the GPU machine |
+| `--provider {ollama,openai}` | which model client to use (default: `config.LLM_PROVIDER`) — see **OpenAI-compatible endpoints** below |
+| `--model NAME` | model name, exactly as the provider lists it (for Ollama, pull it first with `ollama pull`) |
+| `--ollama-url URL` | Ollama server, e.g. `http://gpu-box:11434` for the GPU machine (`ollama` provider only) |
 | `--temperature T` | sampling temperature; 0 = deterministic-ish, above 0 makes `--seed` and `--repeat` meaningful |
 | `--num-ctx N` | context window in tokens |
 | `--seed N` | sampling seed; with `--repeat`, run *i* uses seed + *i* |
@@ -39,6 +40,29 @@ The agent (and its MCP client) runs on the machine with Burp, because Burp's MCP
 on localhost. Only the model runs elsewhere: Ollama on the GPU machine must listen on the network
 (`OLLAMA_HOST=0.0.0.0`). That traffic is unencrypted HTTP, so use a trusted network, VPN or SSH tunnel
 for real client data.
+
+## OpenAI-compatible endpoints
+
+The model is the only thing that changes between providers: the same agent loop, tools, logging,
+truncation, nudge, allowlist and auth apply either way. `OpenAIChatClient` (`src/llm_client.py`)
+talks to any endpoint that implements `GET {base_url}/models` and `POST {base_url}/chat/completions`
+in OpenAI's shape - e.g. a self-hosted model behind vLLM/llama.cpp/etc., not only api.openai.com.
+
+Set these in `config.py` (the key belongs in `config_local.py`, gitignored):
+
+```python
+LLM_PROVIDER = "openai"        # or pass --provider openai per run; "ollama" stays the default
+OPENAI_BASE_URL = "https://your-endpoint/v1"
+OPENAI_API_KEY = "..."         # config_local.py only - never commit a real key
+MODEL = "glm-5.3-flash"
+MAX_OUTPUT_TOKENS = 8192       # cap on the reply; keep it comfortably under the endpoint's real context window
+```
+
+`--provider {ollama,openai}` overrides `config.LLM_PROVIDER` for one run without touching the file.
+`check()` (part of `main.py`'s pre-flight, before anything is sent) confirms the model is listed at
+`GET /models` and that the endpoint actually accepts a tools-enabled request - an endpoint that
+doesn't support tool calling fails immediately with a clear "Cannot start" message instead of
+quietly producing a model that only ever gives narration and never calls a tool.
 
 ## Configuration
 

@@ -14,6 +14,14 @@ TARGET_COOKIES = {
 # DVWA_USERNAME = "admin"
 # DVWA_PASSWORD = "password"
 
+# Only needed if LLM_PROVIDER = "openai" (or --provider openai): an OpenAI-compatible
+# /chat/completions endpoint, e.g. a locally hosted model. The real key is a secret, so it
+# belongs here, never in config.py:
+# LLM_PROVIDER = "openai"
+# OPENAI_BASE_URL = "https://risotto5836.sab.re/v1"
+# OPENAI_API_KEY = "..."
+# MODEL = "glm-5.3-flash"
+
 # Optional: by default ALLOWED_HOSTS is just TARGET_HOST:TARGET_PORT above (set automatically,
 # after this file is loaded). Only set it explicitly if more than the one target must be
 # reachable, e.g. a second host used by one task's setup:

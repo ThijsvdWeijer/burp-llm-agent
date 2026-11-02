@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -18,11 +19,13 @@ from src.approval import Decision, TurnAborted
 from src.llm_client import LLMError
 from src.cli import CliApprover, safe
 from src.guard import GuardError, check_scope
-from src.run_logger import RunLogger, redact_secrets
+from src.run_logger import RunLogger, json_safe, redact_secrets
 from src.scope import ScopeError, scope_from_burp_options, scope_from_config
 from src.session_cookies import CookieSessionClient
 from src.tasks import load_task
-from src.tool_adapter import select_enabled_tools, to_ollama_tool, tool_result_text
+from src.tool_adapter import (
+	parse_openai_tool_call, select_enabled_tools, to_ollama_tool, to_openai_messages, tool_result_text,
+)
 
 HOST, PORT = "127.0.0.1", 8080
 SETTINGS = {
@@ -63,6 +66,18 @@ class CommandLineTests(unittest.TestCase):
 		self.assertEqual(make_llm(parse_args(["--temperature", "0"])).temperature, 0.0, "an explicit 0 must not fall back to the default")
 		self.assertEqual(default.temperature, DEFAULT_TEMPERATURE)
 		self.assertEqual(llm.describe()["model"], "hermes3:8b", "the effective settings are what the log records")
+
+	def test_provider_flag_and_config_both_select_the_openai_client(self) -> None:
+		from src.llm_client import OllamaChatClient, OpenAIChatClient
+		self.assertIsInstance(make_llm(parse_args([])), OllamaChatClient, "ollama stays the unchanged default")
+		with patch.multiple(config, OPENAI_BASE_URL="https://example.test/v1", OPENAI_API_KEY="sk-x", MAX_OUTPUT_TOKENS=4096):
+			llm = make_llm(parse_args(["--provider", "openai", "--model", "glm-5.3-flash"]))
+			self.assertIsInstance(llm, OpenAIChatClient)
+			self.assertEqual((llm.model, llm.base_url, llm.max_output_tokens), ("glm-5.3-flash", "https://example.test/v1", 4096))
+			with patch.object(config, "LLM_PROVIDER", "openai"):
+				self.assertIsInstance(make_llm(parse_args([])), OpenAIChatClient, "config.LLM_PROVIDER works with no flag too")
+		with self.assertRaises(SystemExit):
+			parse_args(["--provider", "bogus"])
 
 	def test_repeat_runs_get_consecutive_seeds_and_need_a_task(self) -> None:
 		args = parse_args(["--task", "sqli-low", "--repeat", "3", "--seed", "10"])
@@ -139,6 +154,37 @@ class ToolAdapterTests(unittest.TestCase):
 	def test_dangerous_burp_tools_are_not_offered(self) -> None:
 		self.assertNotIn("set_proxy_intercept_state", config.TOOL_POLICY)
 		self.assertTrue(set(config.SCOPED_TOOLS) <= set(config.TOOL_POLICY))
+
+	def test_openai_messages_keep_plain_turns_unchanged(self) -> None:
+		history = [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]
+		self.assertEqual(to_openai_messages(history), history)
+
+	def test_openai_messages_synthesize_matching_tool_call_ids(self) -> None:
+		assistant = SimpleNamespace(role="assistant", content="", thinking=None, tool_calls=[
+			SimpleNamespace(function=SimpleNamespace(name="url_encode", arguments={"content": "a b"})),
+			SimpleNamespace(function=SimpleNamespace(name="url_decode", arguments={"content": "a%20b"})),
+		])
+		history = [
+			{"role": "user", "content": "go"},
+			assistant,
+			{"role": "tool", "tool_name": "url_encode", "content": "a+b"},
+			{"role": "tool", "tool_name": "url_decode", "content": "a b"},
+		]
+		converted = to_openai_messages(history)
+		self.assertEqual([call["id"] for call in converted[1]["tool_calls"]], ["call_0", "call_1"])
+		self.assertEqual(converted[1]["tool_calls"][0]["function"], {"name": "url_encode", "arguments": '{"content": "a b"}'})
+		self.assertEqual((converted[2]["tool_call_id"], converted[3]["tool_call_id"]), ("call_0", "call_1"))
+
+	def test_parse_openai_tool_call_decodes_the_json_arguments_string(self) -> None:
+		call = parse_openai_tool_call({"id": "call_0", "type": "function", "function": {
+			"name": "send_http1_request", "arguments": '{"content": "GET / HTTP/1.1"}',
+		}})
+		self.assertEqual((call.function.name, call.function.arguments), ("send_http1_request", {"content": "GET / HTTP/1.1"}))
+
+	def test_parse_openai_tool_call_leaves_malformed_json_as_the_raw_string(self) -> None:
+		"""So agent.py's own existing fallback rejects it cleanly instead of this raising."""
+		call = parse_openai_tool_call({"function": {"name": "x", "arguments": "{not json"}})
+		self.assertEqual(call.function.arguments, "{not json")
 
 
 class ConfigTests(unittest.TestCase):
@@ -243,6 +289,16 @@ class RedactionTests(unittest.TestCase):
 		self.assertIn("200 OK", logged)
 		self.assertNotIn("private", logged)
 		self.assertIn('"eval_count": 4', logged)
+
+	def test_json_safe_recurses_into_plain_objects_like_simplenamespace(self) -> None:
+		"""OpenAIChatClient's response is plain SimpleNamespace objects, not pydantic models -
+		json_safe must still turn them into nested dicts, not just str() the outer one."""
+		call = SimpleNamespace(function=SimpleNamespace(name="send_http1_request", arguments={"content": "GET / HTTP/1.1"}))
+		message = SimpleNamespace(role="assistant", content="", thinking=None, tool_calls=[call])
+		self.assertEqual(json_safe(message), {
+			"role": "assistant", "content": "", "thinking": None,
+			"tool_calls": [{"function": {"name": "send_http1_request", "arguments": {"content": "GET / HTTP/1.1"}}}],
+		})
 
 
 def reply(content: str = "", calls: list[Any] | None = None, tokens: tuple[int, int] = (1, 1)) -> SimpleNamespace:
@@ -541,6 +597,128 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 		with patch.object(config, "MAX_STEPS_PER_TURN", 3):
 			self.assertEqual(await agent.run_turn("loop"), "summary so far")
 		self.assertEqual(looping.tools_offered, [], "the wrap-up call must not offer tools")
+
+
+def openai_client(handler: Any, **overrides: Any) -> Any:
+	from src.llm_client import OpenAIChatClient
+	import httpx
+	kwargs: dict[str, Any] = dict(
+		base_url="https://example.test/v1", api_key="sk-test", model="glm-5.3-flash",
+		temperature=0.0, max_output_tokens=8192, num_ctx=32768,
+	)
+	kwargs.update(overrides)
+	return OpenAIChatClient(transport=httpx.MockTransport(handler), **kwargs)
+
+
+def openai_json(payload: dict[str, Any], status_code: int = 200) -> Any:
+	import httpx
+	def handler(request: Any) -> Any:
+		return httpx.Response(status_code, json=payload)
+	return handler
+
+
+class OpenAIClientTests(unittest.IsolatedAsyncioTestCase):
+	async def test_chat_sends_openai_shaped_request_and_parses_the_reply(self) -> None:
+		import httpx
+		captured: dict[str, Any] = {}
+		def handler(request: httpx.Request) -> httpx.Response:
+			captured["authorization"] = request.headers.get("authorization")
+			captured["body"] = json.loads(request.content)
+			return httpx.Response(200, json={
+				"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+					{"id": "call_0", "type": "function", "function": {
+						"name": "send_http1_request", "arguments": '{"content": "GET / HTTP/1.1"}',
+					}},
+				]}}],
+				"usage": {"prompt_tokens": 11, "completion_tokens": 5},
+			})
+		llm = openai_client(handler, seed=7)
+		tools = [{"type": "function", "function": {"name": "send_http1_request", "description": "", "parameters": {}}}]
+		response = await llm.chat([{"role": "user", "content": "go"}], tools, None)
+		self.assertEqual(captured["authorization"], "Bearer sk-test")
+		body = captured["body"]
+		self.assertEqual((body["model"], body["temperature"], body["max_tokens"], body["seed"]), ("glm-5.3-flash", 0.0, 8192, 7))
+		self.assertEqual((body["tools"], body["tool_choice"]), (tools, "auto"))
+		call = response.message.tool_calls[0]
+		self.assertEqual((call.function.name, call.function.arguments), ("send_http1_request", {"content": "GET / HTTP/1.1"}))
+		self.assertEqual((response.prompt_eval_count, response.eval_count), (11, 5))
+
+	async def test_chat_streams_the_full_content_to_on_token_once(self) -> None:
+		llm = openai_client(openai_json({"choices": [{"message": {"role": "assistant", "content": "hello"}}], "usage": {}}))
+		seen: list[str] = []
+		response = await llm.chat([], [], seen.append)
+		self.assertEqual((response.message.content, seen), ("hello", ["hello"]))
+
+	async def test_chat_without_tools_omits_the_tools_field(self) -> None:
+		import httpx
+		captured: dict[str, Any] = {}
+		def handler(request: httpx.Request) -> httpx.Response:
+			captured["body"] = json.loads(request.content)
+			return httpx.Response(200, json={"choices": [{"message": {"content": ""}}], "usage": {}})
+		await openai_client(handler).chat([], [], None)
+		self.assertNotIn("tools", captured["body"])
+		self.assertNotIn("tool_choice", captured["body"])
+
+	async def test_chat_raises_llm_error_on_a_rejected_request(self) -> None:
+		llm = openai_client(openai_json({"error": "bad request"}, status_code=400))
+		with self.assertRaisesRegex(LLMError, "HTTP 400"):
+			await llm.chat([], [], None)
+
+	async def test_check_passes_when_model_is_listed_and_tools_are_accepted(self) -> None:
+		import httpx
+		def handler(request: httpx.Request) -> httpx.Response:
+			if request.url.path.endswith("/models"):
+				return httpx.Response(200, json={"data": [{"id": "glm-5.3-flash"}]})
+			return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [{"function": {"name": "ping", "arguments": "{}"}}]}}]})
+		out = io.StringIO()
+		with contextlib.redirect_stdout(out):
+			await openai_client(handler).check()  # must not raise
+		self.assertIn("did call it", out.getvalue())
+
+	async def test_check_reports_when_the_probe_never_calls_the_dummy_tool(self) -> None:
+		import httpx
+		def handler(request: httpx.Request) -> httpx.Response:
+			if request.url.path.endswith("/models"):
+				return httpx.Response(200, json={"data": [{"id": "glm-5.3-flash"}]})
+			return httpx.Response(200, json={"choices": [{"message": {"content": "sure, one moment"}}]})
+		out = io.StringIO()
+		with contextlib.redirect_stdout(out):
+			await openai_client(handler).check()  # still must not raise - only Burp's own check() is a hard gate
+		self.assertIn("did NOT call it", out.getvalue())
+
+	async def test_check_fails_clearly_when_the_model_is_missing(self) -> None:
+		llm = openai_client(openai_json({"data": [{"id": "some-other-model"}]}))
+		with self.assertRaisesRegex(LLMError, "not available.*some-other-model"):
+			await llm.check()
+
+	async def test_check_fails_clearly_on_a_bad_api_key(self) -> None:
+		llm = openai_client(openai_json({"error": "unauthorized"}, status_code=401))
+		with self.assertRaisesRegex(LLMError, "rejected the configured API key"):
+			await llm.check()
+
+	async def test_check_fails_clearly_when_the_endpoint_rejects_tool_calling(self) -> None:
+		import httpx
+		def handler(request: httpx.Request) -> httpx.Response:
+			if request.url.path.endswith("/models"):
+				return httpx.Response(200, json={"data": [{"id": "glm-5.3-flash"}]})
+			return httpx.Response(400, text="tools: unsupported parameter")
+		llm = openai_client(handler)
+		with self.assertRaisesRegex(LLMError, "does not support tool calling"):
+			await llm.check()
+
+	async def test_check_fails_clearly_when_unreachable(self) -> None:
+		import httpx
+		def handler(request: httpx.Request) -> httpx.Response:
+			raise httpx.ConnectError("refused")
+		with self.assertRaisesRegex(LLMError, "Cannot reach"):
+			await openai_client(handler).check()
+
+	def test_describe_reports_the_effective_settings(self) -> None:
+		llm = openai_client(openai_json({}))
+		self.assertEqual(llm.describe(), {
+			"base_url": "https://example.test/v1", "model": "glm-5.3-flash",
+			"temperature": 0.0, "max_output_tokens": 8192, "seed": None,
+		})
 
 
 class NudgeTests(unittest.IsolatedAsyncioTestCase):

@@ -1,9 +1,10 @@
-"""Convert between Burp MCP tools/results and Ollama's formats."""
+"""Convert between Burp MCP tools/results and the model clients' wire formats (Ollama, OpenAI)."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 
@@ -30,7 +31,12 @@ def _input_schema(tool: Any) -> dict[str, Any]:
  
 
 def to_ollama_tool(tool: Any) -> dict[str, Any]:
-	"""Wrap one discovered MCP tool in Ollama's function-tool format."""
+	"""Wrap one discovered MCP tool in Ollama's function-tool format.
+
+	This happens to be identical to OpenAI's function-calling tool format, so Agent.create()'s
+	one call to this (building self.tools) serves both OllamaChatClient and OpenAIChatClient -
+	no separate to_openai_tool() is needed.
+	"""
 	return {
 		"type": "function",
 		"function": { 
@@ -73,3 +79,61 @@ def tool_result_text(result: Any) -> str:
 	if "httpResponse=null" in text:
 		text += NO_RESPONSE_NOTE
 	return text
+
+
+def to_openai_messages(messages: Sequence[Any]) -> list[dict[str, Any]]:
+	"""Convert the agent loop's internal history to OpenAI's /chat/completions wire format.
+
+	The internal history (src/agent.py) is a mix of plain dicts (system/user/tool turns) and
+	assistant Message-like objects (role/content/tool_calls attributes - ollama.Message or
+	OpenAIChatClient's own SimpleNamespace). Neither tracks a tool_call id, so one is
+	synthesized here, positionally: a tool-role reply always comes right after the assistant
+	message whose tool_calls it answers, in the same order the model issued them (agent.py
+	always builds the history that way), so matching them up by position is exact.
+	"""
+	converted: list[dict[str, Any]] = []
+	pending_ids: list[str] = []
+	for entry in messages:
+		if isinstance(entry, dict):
+			role = entry.get("role")
+			if role == "tool":
+				call_id = pending_ids.pop(0) if pending_ids else "call_0"
+				converted.append({"role": "tool", "tool_call_id": call_id, "content": entry.get("content") or ""})
+			else:
+				converted.append({"role": role, "content": entry.get("content") or ""})
+			continue
+		calls = list(getattr(entry, "tool_calls", None) or [])
+		out: dict[str, Any] = {
+			"role": getattr(entry, "role", None) or "assistant",
+			"content": getattr(entry, "content", None) or "",
+		}
+		if calls:
+			ids = [f"call_{index}" for index in range(len(calls))]
+			out["tool_calls"] = [_to_openai_tool_call(call_id, call) for call_id, call in zip(ids, calls)]
+			pending_ids = ids
+		converted.append(out)
+	return converted
+
+
+def _to_openai_tool_call(call_id: str, call: Any) -> dict[str, Any]:
+	arguments = call.function.arguments
+	if not isinstance(arguments, str):
+		arguments = json.dumps(arguments)
+	return {"id": call_id, "type": "function", "function": {"name": call.function.name, "arguments": arguments}}
+
+
+def parse_openai_tool_call(raw: dict[str, Any]) -> SimpleNamespace:
+	"""One OpenAI response tool_calls entry -> the internal {function: {name, arguments}}
+	shape agent.py already expects (the same shape Ollama's own tool calls have). `arguments`
+	is parsed from its JSON string when valid, left as the raw string otherwise, so agent.py's
+	own existing fallback (_handle_tool_call) can reject a genuinely malformed call cleanly
+	instead of this raising and crashing the whole run.
+	"""
+	function = raw.get("function") or {}
+	arguments = function.get("arguments")
+	if isinstance(arguments, str):
+		try:
+			arguments = json.loads(arguments)
+		except ValueError:
+			pass
+	return SimpleNamespace(function=SimpleNamespace(name=function.get("name"), arguments=arguments))
