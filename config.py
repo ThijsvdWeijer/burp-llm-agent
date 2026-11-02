@@ -36,7 +36,7 @@ DVWA_VERIFY_PATH = "/index.php"
 # ──────────────────────────── Agent limits ────────────────────────────
 MAX_STEPS_PER_TURN = 30
 MAX_HTTP_REQUESTS = 50
-MAX_IDENTICAL_CALLS_PER_TURN = 1000  # TEMP: disabled to see what mistral-small:24b does without this guard; revert to 2
+MAX_IDENTICAL_CALLS_PER_TURN = 2
 MAX_TOOL_RESULT_CHARS = 12000
 MAX_CONSECUTIVE_FAILED_REQUESTS = 4
 REQUEST_SENDING_TOOLS = frozenset({"send_http1_request", "send_http2_request"})
