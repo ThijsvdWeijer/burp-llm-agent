@@ -1,18 +1,3 @@
-"""Logs in to DVWA, outside the model/approval loop, so a task's `setup` is ready before it runs.
-
-Runs once per run, right after Burp connects and before Agent.create, when the task's
-`setup.needs_login` is true. It sends no prompt, asks for no approval, and is not part of the
-conversation: the model never sees it. Its only output is a cookies dict (PHPSESSID + security),
-handed to src.session_cookies.CookieSessionClient, which is the actual injection point.
-
-Getting a PHPSESSID cookie back is not the same as being logged in: DVWA happily sets a fresh,
-unauthenticated session cookie on every visit to login.php, whether or not the POST that follows
-actually succeeds. So login() ends with one more GET, to config.DVWA_VERIFY_PATH, using the same
-cookies it is about to hand back - if DVWA still treats that session as anonymous (a redirect back
-to login.php, or a login form in the body), this raises instead of silently returning a cookie
-that looks fine but will get every real request bounced to login.php too.
-"""
-
 from __future__ import annotations
 
 import re
@@ -80,9 +65,10 @@ def parse_cookie(response_text: str, name: str) -> str | None:
 	return None
 
 
-def _get_request(host: str, port: int, https: bool, path: str) -> dict[str, Any]:
+def _get_request(host: str, port: int, https: bool, path: str, cookie: str | None = None) -> dict[str, Any]:
+	cookie_line = f"Cookie: {cookie}\r\n" if cookie else ""
 	return {
-		"content": f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n",
+		"content": f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{cookie_line}\r\n",
 		"targetHostname": host, "targetPort": port, "usesHttps": https,
 	}
 
@@ -107,26 +93,16 @@ async def login(
 	mcp: Any, *, host: str, port: int, https: bool, login_path: str,
 	username: str, password: str, security: str, verify_path: str,
 ) -> dict[str, str]:
-	"""Log in to DVWA through Burp (via `mcp.call_tool("send_http1_request", ...)`), verify the
-	resulting session is actually authenticated, and return its cookies:
-	{"PHPSESSID": <the authenticated session>, "security": `security`}.
-
-	Three real requests, in order: GET the login page for its user_token and initial PHPSESSID;
-	POST the credentials and that token with the same PHPSESSID (DVWA does not rotate the session
-	id on login, so the POST's PHPSESSID is used if it sends one, else the GET's); then GET
-	`verify_path` with the resulting cookies to confirm DVWA actually treats this session as
-	logged in, not merely cookied. Raises DvwaAuthError if that last check fails - a cookie alone
-	proves nothing; DVWA sets one on every anonymous visit to login.php too.
-
-	Checked against config.ALLOWED_HOSTS (src/allowlist.py) before anything is sent: all three
-	requests share this one (host, port), so one check covers all of them. Unlike the agent loop,
-	a failure here is not caught and turned into a tool error; it is either a configuration
-	mistake (the login target is not on the allowlist) or a login that silently did not succeed,
-	and either way must stop the run rather than hand the agent a session that will get every
-	real request bounced back to the login page.
-	"""
+    
 	assert_allowed(host, port)
-	get_result = tool_result_text(await mcp.call_tool("send_http1_request", _get_request(host, port, https, login_path)))
+	# The security cookie must go out with the GET and the POST too, not just the cookies this
+	# function returns for later use: DVWA treats a missing/mismatched security cookie as reason
+	# to reset the session (observed live: it falls back to its own "impossible" default and
+	# rotates PHPSESSID mid-request), which invalidates the very user_token this flow just read,
+	# and the login then gets silently rejected (redirected back to login.php).
+	get_result = tool_result_text(await mcp.call_tool(
+		"send_http1_request", _get_request(host, port, https, login_path, cookie=f"security={security}")
+	))
 	get_response = _http_response(get_result)
 	token = parse_user_token(get_response)
 	session_cookie = parse_cookie(get_response, "PHPSESSID")
@@ -135,7 +111,8 @@ async def login(
 
 	fields = {"username": username, "password": password, "user_token": token, "Login": "Login"}
 	post_result = tool_result_text(await mcp.call_tool(
-		"send_http1_request", _post_request(host, port, https, login_path, f"PHPSESSID={session_cookie}", fields)
+		"send_http1_request",
+		_post_request(host, port, https, login_path, f"PHPSESSID={session_cookie}; security={security}", fields),
 	))
 	post_response = _http_response(post_result)
 	session_cookie = parse_cookie(post_response, "PHPSESSID") or session_cookie
@@ -155,21 +132,23 @@ async def login(
 	return cookies
 
 
+def desired_security(task: Any, fallback_cookies: dict[str, str]) -> str:
+	"""The DVWA security level this run should log in with: the task's own setup.dvwa_security
+	if set, else fallback_cookies' "security" (TARGET_COOKIES in config_local.py) - the one knob
+	left to turn for chat mode, or a task with no setup.
+	"""
+	setup = getattr(task, "setup", None) if task is not None else None
+	return (setup.get("dvwa_security") if setup else None) or fallback_cookies.get("security", "low")
+
+
 async def establish_session(
 	mcp: Any, task: Any, *, host: str, port: int, https: bool,
 	login_path: str, verify_path: str, username: str, password: str, fallback_cookies: dict[str, str],
 ) -> dict[str, str]:
-	"""Log in (and verify) if `task.setup.needs_login` is true; otherwise return
-	`fallback_cookies` unchanged.
-
-	`fallback_cookies` is the static, manual TARGET_COOKIES (chat mode, or a task with no setup);
-	it is never itself re-verified, since it may be a session the pentester authenticated by hand.
+	"""Log in fresh, every run (chat or task), so the operator never has to hand-maintain a
+	PHPSESSID - see desired_security() for where the security level comes from.
 	"""
-	setup = getattr(task, "setup", None) if task is not None else None
-	if not (setup and setup.get("needs_login")):
-		return dict(fallback_cookies)
-	security = setup.get("dvwa_security", "low")
 	return await login(
 		mcp, host=host, port=port, https=https, login_path=login_path, verify_path=verify_path,
-		username=username, password=password, security=security,
+		username=username, password=password, security=desired_security(task, fallback_cookies),
 	)

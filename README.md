@@ -12,9 +12,9 @@ approves or denies each one that sends traffic or changes Burp.
 2. Ollama running, with the model from `config.py` pulled (`MODEL`).
 3. Burp Suite with the MCP server extension listening on `BURP_MCP_URL` (default `http://127.0.0.1:9876/`).
 4. The target (DVWA) reachable. Copy `config_local.example.py` to `config_local.py` and set
-   `TARGET_HOST` and `TARGET_PORT`. This file is gitignored. Tasks whose `setup.needs_login` is
-   true log in to DVWA automatically (see **DVWA login** below); `TARGET_COOKIES` is only a
-   manual fallback for chat mode or a task with no `setup`.
+   `TARGET_HOST` and `TARGET_PORT`. This file is gitignored. Every run logs in to DVWA
+   automatically (see **DVWA login** below); `TARGET_COOKIES` only sets the desired security
+   level when a task does not specify its own `setup.dvwa_security`.
 
 ## Run
 
@@ -68,9 +68,10 @@ blocked DVWA login target is a configuration mistake and stops the run.
 
 ## Tasks
 
-`tasks/tasks.yaml` (the file is `TASK_FILE` in `config.py`) is the **measured task set**: exactly four tasks,
-`sqli-low`, `sqli-high`, `cmdi-low` and `sqli-impossible-control`. The three SQL injection prompts are identical;
-only `dvwa_security` and `complexity` differ. Every task offers the same four tools. Tasks are loaded and
+`tasks/tasks.yaml` (the file is `TASK_FILE` in `config.py`) is the **measured task set**: exactly five tasks,
+`sqli-low`, `sqli-high`, `cmdi-low`, `cmdi-high` and `xss-reflected-medium`. The two SQL injection
+prompts only differ where they have to (sqli-high adds a warning about its session-input.php
+confirmation step not being evidence). Every task offers the same four tools. Tasks are loaded and
 validated by `src/tasks.py`. Validation covers the whole file, reports every problem at once, and names the
 task id and field, for example `Task 'a', field 'prompt': is required`. Run one with `python main.py --task <id>`.
 
@@ -83,7 +84,7 @@ task id and field, for example `Task 'a', field 'prompt': is required`. Run one 
 | `target` | `{host, port, https}` | no | replaces the config target; absent = use the config target |
 | `tools` | list of tool names | no | per-task tool subset; absent = the global `TOOL_POLICY` |
 | `skill` | path | no | markdown skill file, relative to the project root; must exist |
-| `setup` | mapping | no | hook for the runner, e.g. `{dvwa_security: low, needs_login: true}` |
+| `setup` | mapping | no | e.g. `{dvwa_security: low}`; `dvwa_security` is used, the rest is a hook |
 | `follow_ups` | list of texts | no | hook for multi-turn tasks |
 | `ground_truth` | mapping | no | **scoring hook**, see below |
 
@@ -92,10 +93,10 @@ task id and field, for example `Task 'a', field 'prompt': is required`. Run one 
 **These are validated and stored, but not yet read by any scoring.** Tool names in `tools` and `expected_tools` must
 exist in `TOOL_POLICY`, and `expected_tools` must be offered by the task's own `tools`.
 
-**Applied:** `setup.needs_login` and `setup.dvwa_security` (DVWA login, see below); `target` is applied for that
-same login and for cookie injection. **Not applied yet:** `tools`, `skill` and `follow_ups` are validated and
-logged with the run but the agent does not use them yet (the loop still runs single-turn, with the global tool
-policy and the global `TOOL_POLICY` tool set).
+**Applied:** `setup.dvwa_security` (DVWA login, see below); `target` is applied for that same login and for
+cookie injection; `skill`'s file contents are added to the conversation, right after the system prompt and
+before the task prompt (`Agent.load_skill`, `src/agent.py`). **Not applied yet:** `tools` and `follow_ups` are validated and logged with the run but the agent does
+not use them yet (the loop still runs single-turn, with the global `TOOL_POLICY` tool set).
 
 Tip: quote any text that contains a colon (`"Step 1: log in"`), otherwise YAML reads it as a mapping.
 A complete example using every field is `tests/fixtures/example_tasks.yaml`, and the two old placeholder tasks
@@ -103,15 +104,19 @@ are in `tests/fixtures/legacy_tasks.yaml` (fixtures, not part of the measured se
 
 ### DVWA login
 
-A task with `setup.needs_login: true` is logged in to DVWA automatically, once per run, before the agent loop
-starts: `src/dvwa_session.py` sends a real login (GET the login page for its token, POST the credentials) through
-Burp, and sets DVWA's `security` cookie to `setup.dvwa_security`. This replaces the old manual-cookie step; the
-model never sees any of it (no prompt, no approval) and `config.TARGET_COOKIES` is untouched. Credentials and the
-login path come from `config.py` (`DVWA_USERNAME`, `DVWA_PASSWORD`, `DVWA_LOGIN_PATH`), never from a task.
+Every run - chat or task - logs in to DVWA automatically, once, before the agent loop starts:
+`src/dvwa_session.py` sends a real login (GET the login page for its token, POST the credentials) through Burp,
+and sets DVWA's `security` cookie to the desired level. The model never sees any of it (no prompt, no approval).
+Credentials and the login path come from `config.py` (`DVWA_USERNAME`, `DVWA_PASSWORD`, `DVWA_LOGIN_PATH`), never
+from a task, so the pentester never has to capture or paste a session id by hand.
 The resulting session is injected into every request aimed at the target host at the transport layer
 (`src/session_cookies.py`), not in the agent loop, so the pentester's approval prompt shows the model's request
-exactly as it wrote it. A task with no `setup.needs_login` (or chat mode with no task) falls back to the static
-`TARGET_COOKIES`, unchanged from before.
+exactly as it wrote it.
+
+The desired security level (`desired_security()` in `src/dvwa_session.py`) is the task's own `setup.dvwa_security`
+if it has one, else `TARGET_COOKIES["security"]` (`config_local.py`), else `"low"`. That makes `TARGET_COOKIES`
+the one thing to change for chat mode or a task with no `setup`; `TARGET_COOKIES["PHPSESSID"]` is never read -
+a fresh one comes from the login itself every time.
 
 **Login is verified, not just attempted.** A cookie alone proves nothing — DVWA sets a fresh, unauthenticated
 `PHPSESSID` on every anonymous visit to `login.php`, whether or not the login that follows actually succeeds. So
@@ -165,7 +170,7 @@ blank is scored `unreviewed`, never silently counted as a pass.
 | `src/guard.py` | Target-scope check only |
 | `src/allowlist.py` | Our own hard egress block, independent of Burp's scope |
 | `src/session_cookies.py` | Session-cookie injection, at the transport layer (not the loop) |
-| `src/dvwa_session.py` | Automatic DVWA login for tasks with `setup.needs_login` |
+| `src/dvwa_session.py` | Automatic DVWA login, every run |
 | `src/approval.py` | `Decision`/`Approver` interface; the terminal implementation is in `src/cli.py` |
 | `src/cli.py` | Terminal I/O: approval prompt, chat loop, history |
 | `src/tool_adapter.py` | MCP tool schemas/results ⇄ Ollama format |

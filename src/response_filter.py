@@ -28,12 +28,35 @@ _ENVELOPE_RE = re.compile(r"^(.*?httpResponse=)(.*)(, messageAnnotations=.*)$", 
 _STATUS_LINE_RE = re.compile(r"\AHTTP/\S+\s+(\d{3})")
 _CONTENT_TYPE_RE = re.compile(r"(?im)^content-type:\s*([^\r\n;]+)")
 _STATUS_IN_RESULT_RE = re.compile(r"httpResponse=HTTP/\S+\s+(\d{3})")
+_REQUEST_LINE_RE = re.compile(r"httpRequest=(\S+)\s+(\S+)\s+HTTP/")
 
 
 def response_status(text: str) -> int | None:
 	"""The HTTP status code a request-sending tool's result reports, or None (no response / unreadable)."""
 	match = _STATUS_IN_RESULT_RE.search(text)
 	return int(match.group(1)) if match else None
+
+
+def request_path(text: str) -> str | None:
+	"""The method and path (query string dropped) of a tool result's embedded HTTP request, or
+	None if it can't be found - used to tell whether two requests targeted "the same page".
+	"""
+	match = _REQUEST_LINE_RE.search(text)
+	if not match:
+		return None
+	method, path = match.groups()
+	return f"{method} {path.split('?', 1)[0]}"
+
+
+def response_body_signature(text: str) -> str | None:
+	"""Just the response body (headers dropped - a Date header always differs even for two
+	otherwise-identical responses), or None if the result has no parseable HTTP response.
+	"""
+	match = _ENVELOPE_RE.match(text)
+	if not match:
+		return None
+	split = _split_response(match.group(2))
+	return split[1] if split else None
 
 
 @dataclass
@@ -153,3 +176,39 @@ def strip_noise_headers_anywhere(text: str, dropped_names: frozenset[str] | None
 	lines = text.splitlines(keepends=True)
 	kept = [line for line in lines if line.partition(":")[0].strip().lower() not in names]
 	return "".join(kept)
+
+
+# Items are JSON objects whose "request" string embeds its own escaped \r\n, so there is no real
+# newline between "Cookie:" and "security=" to anchor on - just look for the substring, stopping
+# at the closing quote of that JSON string field so a later item's Cookie header is never matched.
+_SECURITY_COOKIE_RE = re.compile(r"Cookie:[^\"]*?\bsecurity=([^;\\\"]+)")
+
+
+def filter_history_by_security(text: str, current_security: str | None) -> tuple[str, int]:
+	"""Drop history items whose request carries a *different* `security` cookie than the current
+	session's, before a history/organizer dump reaches the model.
+
+	Burp's proxy/organizer history is shared across every run and task and is never cleared (by
+	design - this only changes what the model is shown, nothing is removed from Burp itself), so a
+	plain "find the target page" search can otherwise hand the model a stale item from a different
+	DVWA security level and have it misapply that level's technique to the current task (e.g.
+	DVWA's high-only session-input.php to a low-level task). An item with no `security` cookie at
+	all is kept - there is nothing in it to contradict the current level.
+
+	Returns (text, dropped_count).
+	"""
+	if not current_security:
+		return text, 0
+	prefix, body = "", text
+	first_brace = text.find("{")
+	if text.startswith("[") and first_brace > 0:
+		prefix, body = text[:first_brace], text[first_brace:]
+	kept: list[str] = []
+	dropped = 0
+	for chunk in body.split("\n\n"):
+		match = _SECURITY_COOKIE_RE.search(chunk)
+		if match and match.group(1).strip() != current_security:
+			dropped += 1
+			continue
+		kept.append(chunk)
+	return prefix + "\n\n".join(kept), dropped

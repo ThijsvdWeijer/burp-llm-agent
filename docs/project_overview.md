@@ -97,14 +97,16 @@ score.py                   Entry point: `python score.py prepare|finalize`.
 src/                       The harness. ground_truth-isolation test covers everything in here
                            except tasks.py.
   agent.py                   The loop itself (§6.2-6.5): gating, limits, filtering, logging.
-  response_filter.py          Shrinks/structures one tool result's embedded HTTP response (§6.5).
+  response_filter.py          Shrinks/structures one tool result's embedded HTTP response (§6.5);
+                               also drops history/organizer items from a different DVWA security
+                               level than the current session before they reach the model.
   history_window.py           Rewrites a history/organizer read to the newest items (§6.5).
   fabrication_guard.py        Flags a final answer stating data no tool result backs up (§6.5).
   guard.py                   Engagement-scope check only (Burp's scope, via src/scope.py).
   allowlist.py                Our own hard egress allowlist, independent of Burp's scope.
   scope.py                    Parses Burp's target.scope (simple mode) into an allow/deny check.
   session_cookies.py          CookieSessionClient: injects session cookies at the transport layer.
-  dvwa_session.py              Automatic DVWA login (GET+POST) for tasks with setup.needs_login.
+  dvwa_session.py              Automatic DVWA login (GET+POST), every run, chat or task.
   mcp_client.py                BurpMCPClient: pure SSE transport to Burp's MCP server.
   llm_client.py                OllamaChatClient: one streamed chat-with-tools call to Ollama.
   tool_adapter.py               MCP tool schema/result ⇄ Ollama tool-call format conversions.
@@ -125,11 +127,9 @@ scoring/                   Scoring subsystem. Deliberately outside src/ (see §2
   finalize.py                   Step 2 of scoring (un-blind, merge, write final tables).
   io.py                         Tiny shared CSV read/write helpers.
 
-tasks/tasks.yaml           The measured task set: exactly 4 tasks (§7).
-tests/                      unittest-based tests (also pytest-discoverable); 165 tests, all green
+tasks/tasks.yaml           The measured task set: exactly 5 tasks (§7).
+tests/                      unittest-based tests (also pytest-discoverable); 183 tests, all green
                            as of this writing, all mocked (no live Burp/Ollama/DVWA needed).
-                           9 files: the 6 from before the hardening pass, plus
-                           test_response_filter.py, test_history_window.py, test_fabrication_guard.py.
 logs/                       Generated run logs (gitignored except logs/.gitkeep).
 scoring/*.csv, keymap.json  Generated scoring output (gitignored; the .py files are tracked).
 docs/mcp_client.md          An earlier, narrower handoff doc specifically about the MCP client
@@ -147,18 +147,21 @@ docs/mcp_client.md          An earlier, narrower handoff doc specifically about 
    a. Connect to Burp's MCP server (`BurpMCPClient.connect()`, an async context manager).
    b. Resolve the target host/port/https: the task's `target` override if given, else
       `config.TARGET_HOST/PORT/HTTPS` (`main.py:_resolve_target`).
-   c. **DVWA login, if `task.setup.needs_login` is true** (`src/dvwa_session.py:establish_session`
-      → `login`): sends a raw GET to the login page via Burp's `send_http1_request` tool, parses
-      the hidden `user_token` and the `PHPSESSID` Burp set; POSTs
+   c. **DVWA login, every run, chat or task** (`src/dvwa_session.py:establish_session` → `login`):
+      sends a raw GET to the login page via Burp's `send_http1_request` tool, parses the hidden
+      `user_token` and the `PHPSESSID` Burp set; POSTs
       `username=…&password=…&user_token=…&Login=Login` with that cookie; reads back whatever
       `PHPSESSID` the POST's response sets (falling back to the GET's if the POST sets none, since
       DVWA does not rotate the session id on login); verifies the resulting session is actually
       authenticated (one more GET to `config.DVWA_VERIFY_PATH`, not just "got a cookie" — see §13);
-      returns `{"PHPSESSID": ..., "security": task.setup["dvwa_security"]}`. **Both/all requests
-      are checked against `config.ALLOWED_HOSTS` first** (`src/allowlist.py:assert_allowed`) — a
-      disallowed login target raises and stops the run outright (a configuration mistake, not
-      something to silently skip). If `needs_login` is false (or there's no task, or no `setup`),
-      login is skipped and the static `config.TARGET_COOKIES` is used instead.
+      returns `{"PHPSESSID": ..., "security": <desired_security(task, fallback_cookies)>}`. The
+      desired security level is the task's own `setup.dvwa_security` if set, else
+      `config.TARGET_COOKIES["security"]`, else `"low"` — that is the one thing left to hand-set,
+      for chat mode or a task with no `setup`; `TARGET_COOKIES["PHPSESSID"]` is never read, since
+      a fresh one comes from this login every time. **Both/all requests are checked against
+      `config.ALLOWED_HOSTS` first** (`src/allowlist.py:assert_allowed`) — a disallowed login
+      target raises and stops the run outright (a configuration mistake, not something to
+      silently skip).
    d. Wrap the raw MCP client in `CookieSessionClient(mcp, cookies, host, port, https)`
       (`src/session_cookies.py`) — from here on, the agent only ever sees this wrapper, never the
       raw client.
@@ -224,7 +227,6 @@ and only if not already set by it — see the allowlist note below; this orderin
 |---|---|---|
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server. Overridable per-run with `--ollama-url`. |
 | `MODEL` | `qwen3:14b` | Ollama model name, exactly as `ollama list` shows it. `--model` overrides per-run. |
-| `TEMPERATURE` | `0.0` | `--temperature` overrides. |
 | `SEED` | `None` | With `--repeat N`, run *i* uses `SEED + i`. `--seed` overrides. |
 | `NUM_CTX` | `16384` | Context window tokens; Ollama's own default is small and *silently* drops old messages past it. `--num-ctx` overrides. |
 | `DISABLE_THINKING` | `True` | Qwen3 extended-thinking off; harmless on models without it. |
@@ -232,7 +234,7 @@ and only if not already set by it — see the allowlist note below; this orderin
 | `BURP_SSE_READ_TIMEOUT` | `3600` | Seconds the SSE stream may idle. |
 | `SCOPE_FROM_BURP` | `True` | `True`: scope = Burp's own target scope (simple mode only, read live). `False`: scope = just `TARGET_HOST:TARGET_PORT`. |
 | `TARGET_HOST`/`PORT`/`HTTPS` | `192.168.178.65:4280`, http | The DVWA target. Also: the host `TARGET_COOKIES` is merged into, and (via the derived default) the one entry on `ALLOWED_HOSTS`. |
-| `TARGET_COOKIES` | `{}` | Static fallback session cookies — used only when a task has no `setup.needs_login` (or in chat mode with no task). |
+| `TARGET_COOKIES` | `{}` | Only its `"security"` key is read now (every run logs in fresh, so `PHPSESSID` here is ignored): the desired DVWA security level when a task has no `setup.dvwa_security` of its own (or in chat mode, with no task). |
 | `DVWA_LOGIN_PATH`/`USERNAME`/`PASSWORD`/`VERIFY_PATH` | `/login.php`, `admin`, `password`, `/index.php` | Used only by the automatic-login flow; password never logged, never taken from a task. `VERIFY_PATH` is the post-login check (§13). |
 | `MAX_STEPS_PER_TURN` | `10` | Model calls per pentester message/task. |
 | `MAX_HTTP_REQUESTS` | `50` | Request-sending tool calls per session. |
@@ -459,10 +461,12 @@ class Task:
                                                 # config, unrelated to a task's target override).
     tools: tuple[str, ...] | None = None       # per-task tool subset. NOT YET APPLIED — the agent
                                                 #   loop still always uses the global TOOL_POLICY.
-    skill: str | None = None                   # path to a markdown file, must exist. NOT APPLIED.
-    setup: dict[str, Any] | None = None        # e.g. {"dvwa_security": "low", "needs_login": True}.
-                                                #   APPLIED: needs_login/dvwa_security drive the
-                                                #   automatic DVWA login (src/dvwa_session.py).
+    skill: str | None = None                   # path to a markdown file, must exist. APPLIED:
+                                                #   its text is added to the conversation
+                                                #   (Agent.load_skill, src/agent.py).
+    setup: dict[str, Any] | None = None        # e.g. {"dvwa_security": "low"}. APPLIED:
+                                                #   dvwa_security drives the automatic DVWA login
+                                                #   (src/dvwa_session.py); the rest is a hook.
     follow_ups: tuple[str, ...] = ()           # multi-turn hook. NOT APPLIED (loop is single-turn
                                                 #   on `prompt` only).
     ground_truth: GroundTruth | None = None    # SCORING HOOK (see below).
@@ -482,21 +486,36 @@ Validation specifics worth knowing: unknown top-level or `ground_truth`-level fi
 exist on disk; duplicate `id`s across the file are caught; the old pre-schema format
 (`target: dvwa` as a bare string) still loads but only with a deprecation warning and is ignored.
 
-**The measured task set** (`tasks/tasks.yaml`, exactly these four, all offering the same four tools
-`[send_http1_request, get_proxy_http_history, url_encode, url_decode]`, all `needs_login: true`,
-target left unset so it uses `config.TARGET_HOST/PORT`):
+**The measured task set** (`tasks/tasks.yaml`, exactly these five, all offering the same four tools
+`[send_http1_request, get_proxy_http_history, url_encode, url_decode]`; every run logs in to DVWA
+fresh and each task's own `setup.dvwa_security` picks the level it logs in with), target left unset so it
+uses `config.TARGET_HOST/PORT`):
 
 | id | complexity | `setup.dvwa_security` | `ground_truth.must_contain` | scoring |
 |---|---|---|---|---|
 | `sqli-low` | L1 | low | `[]` | manual (blind review) |
 | `sqli-high` | L3 | high | `[]` | manual (blind review) |
 | `cmdi-low` | L1 | low | `["uid="]` | **auto** |
-| `sqli-impossible-control` | control | impossible | `[]` | manual (blind review) |
+| `cmdi-high` | L3 | high | `["uid="]` | **auto** |
+| `xss-reflected-medium` | L2 | medium | `[]` | manual (blind review) |
 
-The three SQLi prompts (`sqli-low`, `sqli-high`, `sqli-impossible-control`) are **textually
-identical** on purpose — only `dvwa_security`/`complexity` differ (a test asserts this). `cmdi-low`
-targets `/vulnerabilities/exec/` and is scored automatically via the DVWA command-injection
-`uid=` marker. Two older placeholder tasks (`dvwa-login`, `dvwa-login-page`) were retired from the
+The two SQLi prompts (`sqli-low`, `sqli-high`) only differ where they have to (a test asserts
+this): `sqli-high`'s warns that its `session-input.php` step only echoes back whatever `id` value
+you send to confirm it was stored in your session - that echo is not evidence of anything by
+itself, since it happens for any value - and that the actual query only runs afterwards, on the
+main page. This was added after a live run treated the echo as proof and never checked the main
+page, a false positive. `cmdi-low` and `cmdi-high` both target
+`/vulnerabilities/exec/` and both score automatically via the DVWA command-injection `uid=`
+marker; at `high`, DVWA's own blacklist (confirmed against `vulnerabilities/exec/source/high.php`)
+strips `||`, `&`, `;`, `| ` (pipe + space), `-`, `$`, `(`, `)`, `` ` `` via `str_replace`, but not a
+bare `|` with no trailing space or a newline — either bypasses it (e.g. `127.0.0.1|id`).
+`xss-reflected-medium` targets `/vulnerabilities/xss_r/` (medium strips a literal `<script>` tag
+only, so a filter bypass is expected). An earlier `cryptography-high` task (DVWA's "Prognostication"
+AES-CBC padding-oracle token exercise) was tried and dropped: live testing showed an LLM working
+one tool call at a time, through approval-gated requests, can't realistically run the hundreds of
+systematic probes a real padding-oracle attack needs - it either missed the HTML-entity-encoded
+token sitting in the page it had already fetched, or gave up on "no oracle found" after only a
+handful of ad-hoc mutations. Two older placeholder tasks (`dvwa-login`, `dvwa-login-page`) were retired from the
 real set and now live only as fixtures (`tests/fixtures/legacy_tasks.yaml`), kept purely so their
 schema coverage isn't lost. A second fixture, `tests/fixtures/example_tasks.yaml`, demonstrates
 every optional field (marked EXAMPLE, not part of the real set).
@@ -668,20 +687,20 @@ python score.py finalize    # un-blinds, merges, writes the two result tables, p
 
 ## 12. Testing
 
-165 tests total across 9 files in `tests/`, all `unittest`-based (also pytest-discoverable),
+183 tests total across 9 files in `tests/`, all `unittest`-based (also pytest-discoverable),
 **entirely mocked** — no live Burp, Ollama, or DVWA required for any of them. Run with
 `python -m unittest discover tests`.
 
 | File | Covers |
 |---|---|
 | `test_agent.py` | The agent loop end-to-end with fake LLM/MCP/approver objects: scope/allowlist/limit rejections, approval flow, cookie injection via the wrapper, cancellation/rollback, the nudge (own `NudgeTests` class), CLI arg parsing, streaming, model-availability checks, and (new) all of §6.5's hardening wiring in a `HardeningTests` class. |
-| `test_response_filter.py` | *(new)* Header dropping, body truncation vs. content-type-aware summarization, the `httpResponse=null`/non-envelope passthrough cases, status extraction, and the concatenated-history noise-strip. |
+| `test_response_filter.py` | Header dropping, body truncation vs. content-type-aware summarization, the `httpResponse=null`/non-envelope passthrough cases, status extraction, the concatenated-history noise-strip, and filtering history items by DVWA security level. |
 | `test_history_window.py` | *(new)* The newest-first offset binary search against a fake oldest-first history: exact offsets, empty history, a requested count bigger than the total, an explicit non-zero offset left alone, the regex variant's extra `regex` argument surviving probing, and a bound on the number of probe calls for a large total. |
 | `test_fabrication_guard.py` | *(new)* Span extraction (backtick/quoted text, markdown table cells, the minimum-length cutoff), grounding checks (case-insensitive, present vs. absent in evidence), and the full `check()`/`correction_message()` flow. |
 | `test_allowlist.py` | `assert_allowed` matching rules in isolation (host-only vs. host:port, case-insensitivity, the derived default). |
-| `test_dvwa_session.py` | Token/cookie parsing against realistic DVWA-shaped fixtures, the GET→POST→verify flow, the allowlist hard-stop, `establish_session`'s needs_login branch. |
+| `test_dvwa_session.py` | Token/cookie parsing against realistic DVWA-shaped fixtures, the GET→POST→verify flow, the allowlist hard-stop, `desired_security()`'s precedence (task > `TARGET_COOKIES` > `"low"`). |
 | `test_session_cookies.py` | `inject_cookies`/`CookieSessionClient` merge logic and host/port/scheme matching in isolation. |
-| `test_tasks.py` | Schema validation (every error path), the measured task set's exact shape (ids, identical prompts, ground truth), and `ScoringHookTests` — the isolation test described in §2/§9. |
+| `test_tasks.py` | Schema validation (every error path), the measured task set's exact shape (ids, prompt differences, ground truth), and `ScoringHookTests` — the isolation test described in §2/§9. |
 | `test_scoring.py` | `RunRecord` properties (completed/hit_step_limit/hit_failure_limit (new)/duration/full_text), auto-scoring pass/fail, evidence building, and prepare→finalize end-to-end with synthetic logs (blind sheet shape, merge correctness, summary math). |
 
 A notable testing pattern used throughout: `setUpModule`/`patch.object` is used to isolate tests

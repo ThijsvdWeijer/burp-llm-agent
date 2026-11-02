@@ -14,7 +14,6 @@ tasks:
     skill: tests/fixtures/example_skill.md
     setup:
       dvwa_security: low
-      needs_login: true
     follow_ups:
       - "EXAMPLE follow-up: which parameter was injectable?"  # quote texts that contain a colon
     ground_truth:                    # SCORING HOOK: validated and stored, not read by scoring yet

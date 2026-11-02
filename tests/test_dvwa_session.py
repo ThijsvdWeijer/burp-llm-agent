@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import config
 from src.allowlist import AllowlistError
-from src.dvwa_session import DvwaAuthError, establish_session, login, parse_cookie, parse_user_token
+from src.dvwa_session import DvwaAuthError, desired_security, establish_session, login, parse_cookie, parse_user_token
 from src.tasks import Task
 
 HOST, PORT, HTTPS = "127.0.0.1", 4280, False
@@ -157,6 +157,17 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
 			self.assertIn(field, post_args["content"], post_args["content"])
 		self.assertEqual((post_args["targetHostname"], post_args["targetPort"], post_args["usesHttps"]), (HOST, PORT, HTTPS))
 
+	async def test_get_and_post_already_carry_the_desired_security_cookie(self) -> None:
+		"""Not just the cookies returned for later use: DVWA treats a missing/mismatched security
+		cookie as a reason to reset the session mid-flow, which invalidates the user_token this
+		flow just read and makes the login fail - so the GET and POST need it too."""
+		mcp = successful_mcp()
+		await do_login(mcp, security="high")
+		get_content = mcp.calls[0][1]["content"]
+		post_content = mcp.calls[1][1]["content"]
+		self.assertIn("Cookie: security=high", get_content)
+		self.assertIn("Cookie: PHPSESSID=initial111; security=high", post_content)
+
 	async def test_verify_request_carries_the_resulting_session_cookies(self) -> None:
 		mcp = successful_mcp()
 		await do_login(mcp, security="low")
@@ -260,43 +271,48 @@ async def do_establish(mcp: Any, task: Task | None, **overrides: Any) -> dict[st
 	return await establish_session(mcp, task, **kwargs)
 
 
+class DesiredSecurityTests(unittest.TestCase):
+	def test_tasks_own_setup_wins(self) -> None:
+		self.assertEqual(desired_security(task_with_setup({"dvwa_security": "high"}), {"security": "low"}), "high")
+
+	def test_falls_back_to_the_fallback_cookies_security(self) -> None:
+		self.assertEqual(desired_security(task_with_setup(None), {"security": "medium"}), "medium")
+		self.assertEqual(desired_security(None, {"security": "medium"}), "medium")
+
+	def test_falls_back_to_low_when_nothing_says_otherwise(self) -> None:
+		self.assertEqual(desired_security(task_with_setup(None), {}), "low")
+		self.assertEqual(desired_security(None, {}), "low")
+
+
 class EstablishSessionTests(unittest.IsolatedAsyncioTestCase):
-	async def test_needs_login_false_skips_login_and_verification(self) -> None:
-		mcp = FakeMcp()
-		fallback = {"PHPSESSID": "manual-session", "security": "low"}
-		cookies = await do_establish(mcp, task_with_setup({"needs_login": False}), fallback_cookies=fallback)
-		self.assertEqual(cookies, fallback)
-		self.assertEqual(mcp.calls, [], "no HTTP request must be sent when needs_login is false")
-
-	async def test_no_setup_at_all_skips_login(self) -> None:
-		mcp = FakeMcp()
-		fallback = {"PHPSESSID": "manual-session"}
-		cookies = await do_establish(mcp, task_with_setup(None), fallback_cookies=fallback)
-		self.assertEqual((cookies, mcp.calls), (fallback, []))
-
-	async def test_no_task_at_all_skips_login(self) -> None:
-		mcp = FakeMcp()
-		fallback = {"PHPSESSID": "manual-session"}
-		cookies = await do_establish(mcp, None, fallback_cookies=fallback)
-		self.assertEqual((cookies, mcp.calls), (fallback, []))
-
-	async def test_needs_login_true_logs_in_verifies_and_uses_the_tasks_security_level(self) -> None:
+	async def test_every_run_logs_in_even_with_no_task_or_setup(self) -> None:
 		mcp = successful_mcp()
-		cookies = await do_establish(mcp, task_with_setup({"needs_login": True, "dvwa_security": "high"}))
+		cookies = await do_establish(mcp, None)
+		self.assertEqual(len(mcp.calls), 3, "no task at all must still perform the real login+verify")
+		self.assertEqual(cookies["security"], "low")
+
+	async def test_logs_in_and_uses_the_tasks_security_level(self) -> None:
+		mcp = successful_mcp()
+		cookies = await do_establish(mcp, task_with_setup({"dvwa_security": "high"}))
 		self.assertEqual(cookies["security"], "high")
-		self.assertEqual(len(mcp.calls), 3, "needs_login true must perform the real login+verify, not use the fallback")
+		self.assertEqual(len(mcp.calls), 3)
+
+	async def test_falls_back_to_the_fallback_cookies_security_when_the_task_has_none(self) -> None:
+		mcp = successful_mcp()
+		cookies = await do_establish(mcp, task_with_setup(None), fallback_cookies={"security": "medium"})
+		self.assertEqual(cookies["security"], "medium")
 
 	async def test_establish_session_also_stops_the_run_for_a_disallowed_login_target(self) -> None:
 		mcp = successful_mcp()
 		with patch.object(config, "ALLOWED_HOSTS", ["some-other-host.test"]):
 			with self.assertRaises(AllowlistError):
-				await do_establish(mcp, task_with_setup({"needs_login": True, "dvwa_security": "low"}))
+				await do_establish(mcp, task_with_setup({"dvwa_security": "low"}))
 		self.assertEqual(mcp.calls, [])
 
 	async def test_establish_session_propagates_a_failed_verification(self) -> None:
 		mcp = FakeMcp(get_response_blob(), post_response_blob(), redirect_to_login_verify_blob())
 		with self.assertRaisesRegex(DvwaAuthError, "did not actually authenticate"):
-			await do_establish(mcp, task_with_setup({"needs_login": True, "dvwa_security": "low"}))
+			await do_establish(mcp, task_with_setup({"dvwa_security": "low"}))
 
 
 if __name__ == "__main__":

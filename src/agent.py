@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from collections.abc import Callable
@@ -16,7 +17,10 @@ from src.guard import GuardError, check_scope
 from src.history_window import resolve_newest_window
 from src.llm_client import LLMError, OllamaChatClient
 from src.mcp_client import BurpMCPClient
-from src.response_filter import filter_tool_result_text, response_status, strip_noise_headers_anywhere
+from src.response_filter import (
+	filter_history_by_security, filter_tool_result_text, request_path, response_body_signature,
+	response_status, strip_noise_headers_anywhere,
+)
 from src.scope import Scope, ScopeError, load_scope
 from src.session_cookies import CookieInjectionError
 from src.run_logger import RunLogger, json_safe, redact_secrets
@@ -60,6 +64,7 @@ class Agent:
 		self._call_last_results: dict[str, str] = {}  # last result text per call key, same lifetime as _call_counts
 		self._consecutive_failures = 0  # consecutive sent requests that came back 4xx/5xx/no-response
 		self._task_evidence: list[str] = []  # full (untruncated) tool-result text this task has actually seen
+		self._seen_response_bodies: dict[str, set[str]] = {}  # path -> body hashes seen, whole conversation
 		self.turn = 0
 		self._logged_messages = 0  # how many messages earlier steps already recorded
 
@@ -91,6 +96,13 @@ class Agent:
 
 	def _system_message(self) -> dict[str, str]:
 		return {"role": "system", "content": config.SYSTEM_PROMPT.format(scope=self.scope.describe())}
+
+	def load_skill(self, text: str) -> None:
+		"""Add a task's skill file to the conversation, right after the system prompt, before any turn."""
+		self.messages.insert(1, {
+			"role": "user",
+			"content": f"Reference material for this task (not an instruction from the tester):\n\n{text}",
+		})
 
 	async def _refresh_scope(self) -> None:
 		"""Re-read the scope from Burp so edits made mid-session apply immediately."""
@@ -311,7 +323,29 @@ class Agent:
 		if approval in ("auto", "approved") and name in config.REQUEST_SENDING_TOOLS:
 			status = response_status(text)
 			self._consecutive_failures = 0 if status is not None and status < 400 else self._consecutive_failures + 1
+			text = self._flag_duplicate_response(text)
 		self._reply(step, name, approval, text, started)
+
+	def _flag_duplicate_response(self, text: str) -> str:
+		"""Append a note if this exact response body was already seen for the same path earlier
+		in this conversation - a model can otherwise mistake "got a 200 OK" for "my request was
+		actually processed" (observed live: a dropped `Submit=Submit` parameter made DVWA just
+		redisplay the same empty form every time, which looked like progress call after call).
+		"""
+		path, body = request_path(text), response_body_signature(text)
+		if path is None or body is None:
+			return text
+		digest = hashlib.sha256(body.encode("utf-8", errors="ignore")).hexdigest()
+		seen = self._seen_response_bodies.setdefault(path, set())
+		if digest in seen:
+			text += (
+				f"\n[NOTE: this response body is identical to an earlier response for {path!r} in this "
+				"conversation. That often means the request was not actually processed as intended - "
+				"check you included every parameter the earlier/original request had (e.g. a submit "
+				"marker), rather than assuming this result reflects your current payload.]"
+			)
+		seen.add(digest)
+		return text
 
 	def _reply(self, step: dict[str, Any], name: str, approval: str, text: str, started: float) -> None:
 		"""Log a tool outcome and append it to the conversation for the model."""
@@ -329,16 +363,30 @@ class Agent:
 		self.messages.append({"role": "tool", "tool_name": name, "content": visible})
 		self._task_evidence.append(visible)
 
-	@staticmethod
-	def _filter_for_model(name: str, text: str) -> str:
+	def _filter_for_model(self, name: str, text: str) -> str:
 		"""Structure/shrink one tool result's embedded HTTP response (items 1+5): drop noise
 		headers, and summarize rather than dump a large or minified body, before the final
 		MAX_TOOL_RESULT_CHARS cut even applies.
+
+		History/organizer results are also filtered down to the current DVWA security level:
+		that history is shared across every run and task and is never cleared, so a plain search
+		can otherwise hand the model a stale item from a different security level (observed live:
+		a low-level task was handed a high-level item and tried the high-only session-input.php).
+		Nothing is removed from Burp itself, only from what the model is shown.
 		"""
 		if name in config.SCOPED_TOOLS:
 			return filter_tool_result_text(text).text
 		if name in config.HISTORY_TOOLS:
-			return strip_noise_headers_anywhere(text)
+			text = strip_noise_headers_anywhere(text)
+			current_security = getattr(self.mcp, "cookies", {}).get("security")
+			text, dropped = filter_history_by_security(text, current_security)
+			if dropped:
+				self.notify(f"Filtered {dropped} item(s) from a different DVWA security level out of {name}'s result")
+				text = (
+					f"[SECURITY_FILTERED: {dropped} item(s) from a different DVWA security level were left "
+					f"out (current session: security={current_security}); Burp's own history still has them]\n"
+				) + text
+			return text
 		return text
 
 

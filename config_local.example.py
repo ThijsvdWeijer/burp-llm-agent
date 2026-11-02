@@ -3,9 +3,9 @@
 TARGET_HOST = "127.0.0.1"
 TARGET_PORT = 4280
 TARGET_COOKIES = {
-	# Optional fallback session, used only when a task has no setup.needs_login (or in chat mode
-	# with no task). Tasks with setup.needs_login log in automatically instead (src/dvwa_session.py).
-	# "PHPSESSID": "...",
+	# Every run logs in to DVWA fresh (src/dvwa_session.py), so PHPSESSID is never read from here -
+	# this is only where the desired security level defaults from, when a task has no
+	# setup.dvwa_security of its own (or in chat mode, with no task at all):
 	# "security": "low",
 }
 

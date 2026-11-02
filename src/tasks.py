@@ -2,7 +2,10 @@
 
 Which fields does anything act on today?
   id, title, complexity, prompt  - used (prompt is sent to the model, id names the log).
-  target, tools, skill, setup, follow_ups
+  target                         - used: host/port/https override (main.py:_resolve_target).
+  skill                          - used: read_skill()'s text is added to the conversation (main.py).
+  setup.dvwa_security            - used: the security level logged in with (src/dvwa_session.py).
+  tools, setup (other keys), follow_ups
                                  - validated and carried, but NOT applied yet (hooks for later work).
   ground_truth                   - SCORING HOOK: validated and carried, read by nothing that judges a run.
 """
@@ -63,7 +66,7 @@ class Task:
 	target: TargetOverride | None = None  # None = use the target from config
 	tools: tuple[str, ...] | None = None  # None = fall back to the global config.TOOL_POLICY
 	skill: str | None = None  # path to a markdown skill file, relative to the project root; None = no skill
-	setup: dict[str, Any] | None = None  # hook for the runner, e.g. {"dvwa_security": "low", "needs_login": True}
+	setup: dict[str, Any] | None = None  # e.g. {"dvwa_security": "low"}; dvwa_security is used (src/dvwa_session.py), the rest is a hook for later work
 	follow_ups: tuple[str, ...] = ()  # hook for multi-turn tasks; the loop is single-turn on `prompt` for now
 	ground_truth: GroundTruth | None = None
 
@@ -124,8 +127,8 @@ def _parse_task(item: dict[str, Any], label: str, known: set[str], problems: lis
 
 	tools = _names(item, "tools", known, bad)
 	skill = _text(item, "skill", False, bad)
-	if skill and not _skill_path(skill).is_file():
-		bad("skill", f"file not found: {_skill_path(skill)}")
+	if skill and not skill_path(skill).is_file():
+		bad("skill", f"file not found: {skill_path(skill)}")
 	setup = item.get("setup")
 	if setup is not None and not (isinstance(setup, dict) and all(isinstance(key, str) for key in setup)):
 		bad("setup", "must be a mapping with text keys")
@@ -138,9 +141,14 @@ def _parse_task(item: dict[str, Any], label: str, known: set[str], problems: lis
 	return Task(task_id, prompt, complexity, title, target, tools, skill, setup, follow_ups or (), ground_truth)
 
 
-def _skill_path(skill: str) -> Path:
+def skill_path(skill: str) -> Path:
 	path = Path(skill)
 	return path if path.is_absolute() else config.ROOT / path
+
+
+def read_skill(task: Task) -> str | None:
+	"""The contents of this task's skill file, if it has one."""
+	return skill_path(task.skill).read_text(encoding="utf-8") if task.skill else None
 
 
 def _text(source: dict[str, Any], field: str, required: bool, bad: Any) -> str | None:

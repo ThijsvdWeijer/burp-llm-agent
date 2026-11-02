@@ -6,7 +6,10 @@ import unittest
 from unittest.mock import patch
 
 import config
-from src.response_filter import filter_tool_result_text, response_status, strip_noise_headers_anywhere
+from src.response_filter import (
+	filter_history_by_security, filter_tool_result_text, request_path, response_body_signature,
+	response_status, strip_noise_headers_anywhere,
+)
 
 SETTINGS = {
 	"DROPPED_RESPONSE_HEADERS": frozenset({"report-to", "nel", "cf-ray"}),
@@ -20,6 +23,10 @@ SETTINGS = {
 
 def envelope(response: str) -> str:
 	return f"HttpRequestResponse{{httpRequest=GET / HTTP/1.1\r\n\r\n, httpResponse={response}, messageAnnotations=Annotations{{}}}}"
+
+
+def envelope_full(request_line: str, response: str) -> str:
+	return f"HttpRequestResponse{{httpRequest={request_line} HTTP/1.1\r\n\r\n, httpResponse={response}, messageAnnotations=Annotations{{}}}}"
 
 
 class FilterTests(unittest.TestCase):
@@ -81,6 +88,65 @@ class FilterTests(unittest.TestCase):
 		self.assertNotIn("Cf-Ray", cleaned)
 		self.assertNotIn("Nel", cleaned)
 		self.assertIn("Server: nginx", cleaned)
+
+	def test_request_path_drops_the_query_string(self) -> None:
+		text = envelope_full("GET /vulnerabilities/sqli/?id=1%27+OR+%271%27%3D%271", "HTTP/1.1 200 OK\r\n\r\nbody")
+		self.assertEqual(request_path(text), "GET /vulnerabilities/sqli/")
+
+	def test_request_path_is_none_when_unparseable(self) -> None:
+		self.assertIsNone(request_path("not an envelope at all"))
+
+	def test_response_body_signature_ignores_headers_but_not_body(self) -> None:
+		one = envelope_full("GET /x?id=1", "HTTP/1.1 200 OK\r\nDate: Mon\r\n\r\nsame body")
+		two = envelope_full("GET /x?id=2", "HTTP/1.1 200 OK\r\nDate: Tue\r\n\r\nsame body")
+		three = envelope_full("GET /x?id=3", "HTTP/1.1 200 OK\r\nDate: Mon\r\n\r\ndifferent body")
+		self.assertEqual(response_body_signature(one), response_body_signature(two))
+		self.assertNotEqual(response_body_signature(one), response_body_signature(three))
+
+	def test_response_body_signature_is_none_for_a_null_response(self) -> None:
+		self.assertIsNone(response_body_signature(envelope("null")))
+
+
+def history_item(security: str | None) -> str:
+	"""One history item, shaped like Burp's real output: a JSON object whose "request" string
+	embeds its own escaped \\r\\n (a literal backslash-r-backslash-n, not a real newline)."""
+	cookie = "Cookie: PHPSESSID=abc123; security=" + security + "\\r\\n" if security else ""
+	request = "GET /vulnerabilities/sqli/ HTTP/1.1\\r\\nHost: x\\r\\n" + cookie + "\\r\\n"
+	return '{"request":"' + request + '","response":"HTTP/1.1 200 OK\\r\\n\\r\\nbody"}'
+
+
+class HistorySecurityFilterTests(unittest.TestCase):
+	def test_items_from_a_different_security_level_are_dropped(self) -> None:
+		text = "\n\n".join([history_item("high"), history_item("low"), history_item("high")])
+		filtered, dropped = filter_history_by_security(text, "low")
+		self.assertEqual(dropped, 2)
+		self.assertNotIn("security=high", filtered)
+		self.assertIn("security=low", filtered)
+
+	def test_items_with_no_security_cookie_are_kept(self) -> None:
+		text = "\n\n".join([history_item(None), history_item("high")])
+		filtered, dropped = filter_history_by_security(text, "low")
+		self.assertEqual(dropped, 1)
+		self.assertIn("Host: x", filtered)
+
+	def test_matching_items_are_all_kept_and_nothing_is_dropped(self) -> None:
+		text = "\n\n".join([history_item("low"), history_item("low")])
+		filtered, dropped = filter_history_by_security(text, "low")
+		self.assertEqual(dropped, 0)
+		self.assertEqual(filtered, text)
+
+	def test_no_current_security_level_disables_filtering(self) -> None:
+		text = "\n\n".join([history_item("high"), history_item("low")])
+		filtered, dropped = filter_history_by_security(text, None)
+		self.assertEqual((filtered, dropped), (text, 0))
+
+	def test_a_leading_bracket_note_survives_even_if_the_first_item_is_dropped(self) -> None:
+		note = "[HISTORY_NEWEST_FIRST: showing the newest 2 of 5 items]\n"
+		text = note + "\n\n".join([history_item("high"), history_item("low")])
+		filtered, dropped = filter_history_by_security(text, "low")
+		self.assertEqual(dropped, 1)
+		self.assertTrue(filtered.startswith(note))
+		self.assertIn("security=low", filtered)
 
 
 if __name__ == "__main__":

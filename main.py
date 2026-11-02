@@ -10,25 +10,25 @@ import config
 from src import cli
 from src.agent import Agent
 from src.approval import Approver, AutoApprover
-from src.dvwa_session import establish_session
+from src.dvwa_session import desired_security, establish_session
 from src.llm_client import LLMError, OllamaChatClient
 from src.mcp_client import BurpMCPClient, MCPTransportError, exception_messages
 from src.run_logger import RunLogger
 from src.session_cookies import CookieSessionClient
-from src.tasks import Task, load_task
+from src.tasks import Task, load_task, read_skill
 
 INTERRUPTED = 130  # exit code of a run stopped with Ctrl-C
+DEFAULT_TEMPERATURE = 0.0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-	"""Command-line options. The model flags override config.py for this invocation only."""
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument("--task", help="run this task id from the task file and exit (default: interactive chat)")
 	parser.add_argument("--repeat", type=int, default=1, help="run the task N times, each with its own log (needs --task)")
 	parser.add_argument("--auto-approve", action="store_true", help="approve every 'ask' tool call (benchmark runs only)")
 	parser.add_argument("--model", help="Ollama model, exactly as `ollama list` shows it (default: config.MODEL)")
 	parser.add_argument("--ollama-url", help="Ollama server, e.g. http://gpu-box:11434 (default: config.OLLAMA_URL)")
-	parser.add_argument("--temperature", type=float, help="sampling temperature; 0 = always the likeliest token (default: config.TEMPERATURE)")
+	parser.add_argument("--temperature", type=float, help="sampling temperature; 0 = always the likeliest token (default: 0.0)")
 	parser.add_argument("--num-ctx", type=int, help="context window in tokens (default: config.NUM_CTX)")
 	parser.add_argument("--seed", type=int, help="sampling seed; run i of --repeat uses seed+i (default: config.SEED)")
 	args = parser.parse_args(argv)
@@ -54,7 +54,7 @@ def make_llm(args: argparse.Namespace, run_index: int = 0) -> OllamaChatClient:
 	return OllamaChatClient(
 		url=args.ollama_url or config.OLLAMA_URL,
 		model=args.model or config.MODEL,
-		temperature=config.TEMPERATURE if args.temperature is None else args.temperature,
+		temperature=DEFAULT_TEMPERATURE if args.temperature is None else args.temperature,
 		num_ctx=args.num_ctx or config.NUM_CTX,
 		disable_thinking=config.DISABLE_THINKING,
 		seed=None if seed is None else seed + run_index,
@@ -74,26 +74,25 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 	try:
 		async with BurpMCPClient(config.BURP_MCP_URL, config.BURP_SSE_READ_TIMEOUT).connect() as mcp:
 			host, port, https = _resolve_target(task)
-			needs_login = bool(task and task.setup and task.setup.get("needs_login"))
-			if needs_login:
-				cli.progress(f"Logging in to DVWA at {host}:{port} (security={task.setup.get('dvwa_security', 'low')})...")
+			security = desired_security(task, config.TARGET_COOKIES)
+			cli.progress(f"Logging in to DVWA at {host}:{port} (security={security})...")
 			cookies = await establish_session(
 				mcp, task, host=host, port=port, https=https, login_path=config.DVWA_LOGIN_PATH,
 				verify_path=config.DVWA_VERIFY_PATH, username=config.DVWA_USERNAME, password=config.DVWA_PASSWORD,
 				fallback_cookies=config.TARGET_COOKIES,
 			)
-			# establish_session() raises if needs_login is true and verification fails, so reaching
-			# this line with needs_login true means login was actually verified, not just attempted.
-			logger.add_metadata({"dvwa_login": {
-				"done": needs_login, "verified": needs_login,
-				"security": task.setup.get("dvwa_security") if needs_login else None,
-			}})
+			# establish_session() raises if verification fails, so reaching this line means login
+			# was actually verified, not just attempted.
+			logger.add_metadata({"dvwa_login": {"done": True, "verified": True, "security": security}})
 			session_mcp = CookieSessionClient(mcp, cookies, host, port, https)
 			agent = await Agent.create(
 				llm, session_mcp, approver, logger, notify=cli.progress, on_token=cli.stream_token, task_mode=task is not None,
 			)
 			if task:
 				print(f"\n=== {task.id} with {llm.model} (run {run_index + 1}/{args.repeat}) ===")
+				skill_text = read_skill(task)
+				if skill_text:
+					agent.load_skill(skill_text)
 				output = await agent.run_turn(task.prompt)  # streamed to the console as it is written
 				print()
 			else:

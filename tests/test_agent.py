@@ -12,7 +12,7 @@ from typing import Any
 from unittest.mock import patch
 
 import config
-from main import make_llm, parse_args
+from main import DEFAULT_TEMPERATURE, make_llm, parse_args
 from src.agent import Agent, AgentError
 from src.approval import Decision, TurnAborted
 from src.llm_client import LLMError
@@ -60,8 +60,8 @@ class CommandLineTests(unittest.TestCase):
 		args = parse_args(["--model", "hermes3:8b", "--ollama-url", "http://gpu:11434", "--num-ctx", "8192", "--temperature", "0.3"])
 		llm = make_llm(args)
 		self.assertEqual((llm.model, llm.url, llm.num_ctx, llm.temperature), ("hermes3:8b", "http://gpu:11434", 8192, 0.3))
-		self.assertEqual(make_llm(parse_args(["--temperature", "0"])).temperature, 0.0, "an explicit 0 must not fall back to config")
-		self.assertEqual(default.temperature, config.TEMPERATURE)
+		self.assertEqual(make_llm(parse_args(["--temperature", "0"])).temperature, 0.0, "an explicit 0 must not fall back to the default")
+		self.assertEqual(default.temperature, DEFAULT_TEMPERATURE)
 		self.assertEqual(llm.describe()["model"], "hermes3:8b", "the effective settings are what the log records")
 
 	def test_repeat_runs_get_consecutive_seeds_and_need_a_task(self) -> None:
@@ -616,6 +616,17 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIn("already saw the result of this exact call", results[1])
 		self.assertIn("200 OK", results[1])
 
+	async def test_identical_response_body_for_the_same_path_is_flagged_on_the_second_call(self) -> None:
+		approver = FakeApprover(Decision(True))
+		calls = [tool_call("send_http1_request", http1()) for _ in range(2)]
+		llm = FakeLLM(reply(calls=[calls[0]]), reply(calls=[calls[1]]), reply("done"))
+		agent, mcp, logger = await make_agent(llm, approver)
+		mcp.call_tool = lambda name, arguments: _coro(result_of(http_envelope("HTTP/1.1 200 OK", body="same empty form")))
+		await agent.run_turn("go")
+		results = [r["result"] for s in logger.data["steps"] for r in s["tool_results"]]
+		self.assertNotIn("NOTE:", results[0])
+		self.assertIn("identical to an earlier response", results[1])
+
 	async def test_a_huge_minified_body_is_summarized_well_under_the_hard_cap(self) -> None:
 		approver = FakeApprover(Decision(True))
 		llm = FakeLLM(reply(calls=[tool_call("send_http1_request", http1())]), reply("done"))
@@ -674,6 +685,25 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
 		visible = agent.messages[-2]["content"]
 		self.assertIn("RECENT_TARGET_REQUEST", visible)
 		self.assertNotIn("STALE_OLD_SESSION", visible)
+
+	async def test_history_items_from_a_different_security_level_are_filtered_out(self) -> None:
+		"""Burp's history is shared across every task/run and never cleared; an item from a
+		different DVWA security level than the current session must not reach the model."""
+		approver = FakeApprover(Decision(True))
+		llm = FakeLLM(reply(calls=[tool_call("get_proxy_http_history", {"count": 2, "offset": 0})]), reply("done"))
+		agent, mcp, _ = await make_agent(llm, approver)  # TARGET_COOKIES security="low" (SETTINGS)
+		item = (
+			'{{"request":"GET /vulnerabilities/sqli/ HTTP/1.1\\r\\nCookie: PHPSESSID=x; security={level}\\r\\n\\r\\n",'
+			'"response":"HTTP/1.1 200 OK\\r\\n\\r\\nbody"}}'
+		)
+		mcp.call_tool = lambda name, arguments: _coro(result_of(
+			item.format(level="high") + "\n\n" + item.format(level="low")
+		))
+		await agent.run_turn("go")
+		visible = agent.messages[-2]["content"]
+		self.assertNotIn("security=high", visible)
+		self.assertIn("security=low", visible)
+		self.assertIn("SECURITY_FILTERED", visible)
 
 	async def test_fabrication_block_mode_corrects_an_ungrounded_answer_once_then_accepts(self) -> None:
 		llm = FakeLLM(reply("Found the password: `hunter22`"), reply("I could not confirm a password."))
@@ -762,6 +792,29 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
 
 async def _coro(value: Any) -> Any:
 	return value
+
+
+class SkillTests(unittest.IsolatedAsyncioTestCase):
+	async def test_load_skill_inserts_right_after_the_system_message(self) -> None:
+		agent, _, _ = await make_agent(FakeLLM(), FakeApprover(Decision(True)))
+		agent.load_skill("known-good login request shape")
+		self.assertEqual(agent.messages[0]["role"], "system")
+		self.assertEqual(agent.messages[1]["role"], "user")
+		self.assertIn("known-good login request shape", agent.messages[1]["content"])
+		self.assertEqual(len(agent.messages), 2, "nothing else was in the conversation yet")
+
+	async def test_loaded_skill_is_still_there_for_the_first_turn(self) -> None:
+		llm = FakeLLM(reply("done"))
+		agent, _, _ = await make_agent(llm, FakeApprover(Decision(True)))
+		agent.load_skill("reference text")
+		answer = await agent.run_turn("do the task")
+		self.assertEqual(answer, "done")
+		self.assertEqual(agent.messages[0]["role"], "system")
+		self.assertEqual(agent.messages[1], {
+			"role": "user",
+			"content": "Reference material for this task (not an instruction from the tester):\n\nreference text",
+		})
+		self.assertEqual(agent.messages[2], {"role": "user", "content": "do the task"})
 
 
 if __name__ == "__main__":
