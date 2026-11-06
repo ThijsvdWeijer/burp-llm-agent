@@ -16,7 +16,7 @@ SEED = None
 
 # ──────────────────────────── Model (Ollama provider) ────────────────────────────
 OLLAMA_URL = "http://127.0.0.1:11435"
-NUM_CTX = 65536
+NUM_CTX = 262144 
 DISABLE_THINKING = True
 
 # ──────────────────────────── Model (OpenAI-compatible provider) ────────────────────────────
@@ -36,20 +36,23 @@ TARGET_HTTPS = False
 TARGET_COOKIES: dict[str, str] = {}
 
 # ──────────────────────────── DVWA login (every run logs in fresh; see src/dvwa_session.py) ────────────────────────────
+AUTH_MODE = "dvwa"  # "dvwa" | "none" - "none" skips the scripted login below; the agent starts
+# with TARGET_COOKIES as-is (e.g. {}) and must authenticate itself via the Burp tools if the
+# target needs it, the same way it works out anything else about an unfamiliar target.
 DVWA_LOGIN_PATH = "/login.php"
 DVWA_USERNAME = "admin"
 DVWA_PASSWORD = "password"
 DVWA_VERIFY_PATH = "/index.php"
 
 # ──────────────────────────── Agent limits ────────────────────────────
-MAX_STEPS_PER_TURN = 30
-MAX_HTTP_REQUESTS = 50
+MAX_STEPS_PER_TURN = 50
+MAX_HTTP_REQUESTS = 80
 MAX_IDENTICAL_CALLS_PER_TURN = 2
-MAX_TOOL_RESULT_CHARS = 12000
+MAX_TOOL_RESULT_CHARS = 80000
 MAX_CONSECUTIVE_FAILED_REQUESTS = 4
 REQUEST_SENDING_TOOLS = frozenset({"send_http1_request", "send_http2_request"})
-CONTEXT_WARN_FRACTION = 0.8
-PROGRESS_PREVIEW_CHARS = 1600
+CONTEXT_WARN_FRACTION = 0.5
+PROGRESS_PREVIEW_CHARS = 2500
 
 # ──────────────────────────── Response filtering (src/response_filter.py) ────────────────────────────
 MAX_RESPONSE_BODY_CHARS = 4000

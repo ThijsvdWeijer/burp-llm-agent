@@ -91,16 +91,22 @@ async def run_once(args: argparse.Namespace, task: Task | None, run_index: int) 
 	try:
 		async with BurpMCPClient(config.BURP_MCP_URL, config.BURP_SSE_READ_TIMEOUT).connect() as mcp:
 			host, port, https = _resolve_target(task)
-			security = desired_security(task, config.TARGET_COOKIES)
-			cli.progress(f"Logging in to DVWA at {host}:{port} (security={security})...")
-			cookies = await establish_session(
-				mcp, task, host=host, port=port, https=https, login_path=config.DVWA_LOGIN_PATH,
-				verify_path=config.DVWA_VERIFY_PATH, username=config.DVWA_USERNAME, password=config.DVWA_PASSWORD,
-				fallback_cookies=config.TARGET_COOKIES,
-			)
-			# establish_session() raises if verification fails, so reaching this line means login
-			# was actually verified, not just attempted.
-			logger.add_metadata({"dvwa_login": {"done": True, "verified": True, "security": security}})
+			if config.AUTH_MODE == "none":
+				cookies = dict(config.TARGET_COOKIES)
+				logger.add_metadata({"dvwa_login": {"skipped": True}})
+			elif config.AUTH_MODE == "dvwa":
+				security = desired_security(task, config.TARGET_COOKIES)
+				cli.progress(f"Logging in to DVWA at {host}:{port} (security={security})...")
+				cookies = await establish_session(
+					mcp, task, host=host, port=port, https=https, login_path=config.DVWA_LOGIN_PATH,
+					verify_path=config.DVWA_VERIFY_PATH, username=config.DVWA_USERNAME, password=config.DVWA_PASSWORD,
+					fallback_cookies=config.TARGET_COOKIES,
+				)
+				# establish_session() raises if verification fails, so reaching this line means login
+				# was actually verified, not just attempted.
+				logger.add_metadata({"dvwa_login": {"done": True, "verified": True, "security": security}})
+			else:
+				raise ValueError(f"config.AUTH_MODE must be 'dvwa' or 'none', not {config.AUTH_MODE!r}")
 			session_mcp = CookieSessionClient(mcp, cookies, host, port, https)
 			agent = await Agent.create(
 				llm, session_mcp, approver, logger, notify=cli.progress, on_token=cli.stream_token, task_mode=task is not None,
