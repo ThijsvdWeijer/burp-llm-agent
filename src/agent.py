@@ -67,6 +67,10 @@ class Agent:
 		self._seen_response_bodies: dict[str, set[str]] = {}  # path -> body hashes seen, whole conversation
 		self.turn = 0
 		self._logged_messages = 0  # how many messages earlier steps already recorded
+		# Optional observer (the web UI); receives plain dicts describing what the loop decided.
+		# Purely informational: it never influences a decision and is None for the CLI.
+		self.on_event: Callable[[dict[str, Any]], None] | None = None
+		self._call_seq = 0
 
 	@classmethod
 	async def create(
@@ -93,6 +97,18 @@ class Agent:
 		return cls(
 			llm, mcp, [to_ollama_tool(tool) for tool in selected], approver, logger, scope, notify, on_token, task_mode,
 		)
+
+	def _emit(self, kind: str, **data: Any) -> None:
+		"""Report an event to the observer, if any; an observer error never affects the run."""
+		if self.on_event is None:
+			return
+		try:
+			self.on_event({"type": kind, **data})
+		except Exception:  # noqa: BLE001 - observers are informational only
+			pass
+
+	def _emit_checks(self, call_id: int, name: str, checks: list[dict[str, Any]]) -> None:
+		self._emit("checks", call_id=call_id, name=name, checks=checks)
 
 	def _system_message(self) -> dict[str, str]:
 		return {"role": "system", "content": config.SYSTEM_PROMPT.format(scope=self.scope.describe())}
@@ -248,6 +264,8 @@ class Agent:
 		name = call.function.name
 		started = time.perf_counter()
 		arguments = call.function.arguments
+		self._call_seq += 1
+		self._current_call_id = self._call_seq
 		try:
 			if isinstance(arguments, str):
 				arguments = json.loads(arguments)
@@ -257,31 +275,46 @@ class Agent:
 			step["tool_calls"].append({"name": name, "arguments": str(arguments)})
 			return self._reply(step, name, "rejected", f"ERROR: invalid tool arguments: {error}", started)
 		step["tool_calls"].append({"name": name, "arguments": arguments})
+		call_id = self._current_call_id
+		self._emit("tool_call", call_id=call_id, name=name, arguments=redact_secrets(arguments))
+		checks: list[dict[str, Any]] = []
 
 		if name not in config.TOOL_POLICY:
 			return self._reply(step, name, "rejected", f"ERROR: tool {name!r} is not available", started)
+		scoped = name in config.SCOPED_TOOLS
 		try:
 			if name in config.SCOPED_TOOLS:
 				await self._refresh_scope()  # fresh scope immediately before every request
 			check_scope(name, arguments, self.scope)  # also validates targetHostname/targetPort's types
+			checks.append({"id": "scope", "status": "pass" if scoped else "n/a"})
 			if name in config.SCOPED_TOOLS:
 				# Our own hard egress block (src/allowlist.py): independent of and authoritative
 				# over Burp's scope just checked above, so this still applies even if that scope
 				# is wide open.
 				assert_allowed(arguments["targetHostname"], arguments["targetPort"])
+			checks.append({"id": "allowlist", "status": "pass" if scoped else "n/a"})
 		except (GuardError, ScopeError, AllowlistError) as error:
+			failed = "allowlist" if checks else "scope"
+			checks.append({"id": failed, "status": "fail", "detail": str(error)})
+			self._emit_checks(call_id, name, checks)
 			return self._reply(step, name, "rejected", f"ERROR: {error}", started)
 		key = name + json.dumps(arguments, sort_keys=True)
 		self._call_counts[key] = self._call_counts.get(key, 0) + 1
 		if self._call_counts[key] > config.MAX_IDENTICAL_CALLS_PER_TURN:
+			checks.append({"id": "limits", "status": "fail", "detail": "identical call repeated too often"})
+			self._emit_checks(call_id, name, checks)
 			prior = self._call_last_results.get(key, "")
 			seen = f" You already saw the result of this exact call: {prior[:300]!r}" if prior else ""
 			return self._reply(step, name, "rejected", (
 				f"ERROR: you already made this exact call {config.MAX_IDENTICAL_CALLS_PER_TURN} times for this message. "
 				f"Do not repeat it; change the request or report to the tester what happened.{seen}"), started)
 		if name in config.SCOPED_TOOLS and self.request_count >= config.MAX_HTTP_REQUESTS:
+			checks.append({"id": "limits", "status": "fail", "detail": "request limit reached"})
+			self._emit_checks(call_id, name, checks)
 			return self._reply(step, name, "rejected", "ERROR: request limit for this session reached", started)
 
+		checks.append({"id": "limits", "status": "pass"})
+		self._emit_checks(call_id, name, checks)
 		approval = "auto"
 		if config.TOOL_POLICY[name] == config.ASK:
 			decision = await self.approver.review(name, redact_secrets(arguments))
@@ -357,6 +390,8 @@ class Agent:
 		}.get(approval, approval)
 		self.notify(f"{name} [{outcome}] -> {redact_secrets(text)}")
 		visible, truncated = _cut_for_model(self._filter_for_model(name, text))
+		self._emit("tool_result", call_id=getattr(self, "_current_call_id", 0), name=name, approval=approval,
+			text=redact_secrets(visible), truncated=truncated)
 		if truncated:
 			step["tool_results"][-1]["truncated"] = True
 			self.notify(f"WARNING: {name}'s result was truncated for the model; ask for fewer items or a narrower regex")

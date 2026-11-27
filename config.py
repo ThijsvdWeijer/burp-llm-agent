@@ -180,3 +180,19 @@ try:
 	ALLOWED_HOSTS
 except NameError:
 	ALLOWED_HOSTS = [f"{TARGET_HOST}:{TARGET_PORT}"]
+
+# ──────────────────────────── Web UI (src/web/; local only, see README) ────────────────────────────
+FREE_LOG_DIR = LOG_DIR / "free"  # free (ad-hoc) sessions: a subfolder, so scoring (LOG_DIR/*.json) never sees them
+# The web UI can only pick from these; it cannot add hosts. A target that is not also on
+# ALLOWED_HOSTS above is still blocked by the egress allowlist, exactly as in the CLI.
+try:
+	WEB_TARGETS
+except NameError:
+	WEB_TARGETS = {
+		"dvwa": {"label": "DVWA", "auth_mode": "dvwa", "host": TARGET_HOST, "port": TARGET_PORT, "https": TARGET_HTTPS},
+		"juice-shop": {"label": "OWASP Juice Shop", "auth_mode": "none", "host": "127.0.0.1", "port": 3000, "https": False},
+	}
+try:
+	WEB_MODELS
+except NameError:
+	WEB_MODELS = []  # extra {"provider": "ollama"|"openai", "model": "..."} entries; config.MODEL is always offered

@@ -23,3 +23,7 @@ scoring/results_summary.csv
 .vscode/
 .idea/
 config_local.py
+
+# web UI
+webui/node_modules/
+webui/dist/

@@ -224,3 +224,53 @@ mode, where ending without a tool call is normal.
 ## Tests
 
 `python -m unittest discover tests` (or `pytest`, if installed)
+
+## Web UI (local only, PoC)
+
+A browser front end next to the CLI: pick a task, model and target, watch the run live, approve or
+reject each traffic-sending action, and review/judge past runs. It drives the **same** `Agent`, so the
+same checks (argument parsing, tool allowed, Burp scope, egress allowlist, request limits) and the same
+approval gate apply. The CLI is unchanged.
+
+> **Local only.** The backend binds to `127.0.0.1` (the host is not configurable), rejects non-loopback
+> `Host`/`Origin` headers, and has no authentication. It is a proof of concept, not production software.
+> Never expose it on a network. The UI cannot widen scope, the allowlist or the limits (it can only
+> lower limits), cannot skip approval, and never shows a session cookie value, only that one is attached.
+
+Start the backend (needs Burp with the MCP server and your model server running, as for the CLI):
+
+```
+pip install -r requirements.txt
+python -m src.web            # http://127.0.0.1:8000
+```
+
+Start the frontend in a second terminal:
+
+```
+cd webui && npm install && npm run dev     # http://127.0.0.1:5173 (proxies /api to the backend)
+```
+
+(or `npm run build`, after which the backend itself serves `webui/dist` at http://127.0.0.1:8000.)
+
+End to end against DVWA:
+
+1. Start DVWA, Burp (MCP server on, scope set), and your model; set `TARGET_HOST`/`TARGET_PORT` in `config_local.py`.
+2. Open the UI, choose a task (e.g. `sqli-low`), a model, target **DVWA**, optionally tighten the limits, press **Start run**.
+3. The run logs in to DVWA, then streams model text, each proposed call, its three check results and the
+   filtered tool response. A request that needs approval shows an **Approval card**; the run is paused until you click Approve/Reject.
+4. When it finishes, open **Run history**, read the timeline and mark the run pass / fail / needs-investigation.
+   The verdict is saved next to the log as `<log>.verdict.json` (manual only; scoring ignores these files).
+
+Targets come from `config.WEB_TARGETS` (DVWA and OWASP Juice Shop). A target must also be on
+`ALLOWED_HOSTS`, otherwise the egress allowlist blocks it, exactly as in the CLI. Only one run can be active at a time.
+
+Tests: `python -m pytest tests` (the web tests are in `tests/test_web.py`).
+
+### Free sessions (ad-hoc chat with tools)
+
+**New session** in the sidebar starts a free session: you chat with the model and it may propose Burp tool
+calls at any point. It uses the same agent, so every call passes the same checks (scope, allowlist, limits)
+and every traffic-sending action still waits for your Approve/Reject. Same limit ceilings, same targets.
+A free session is not a benchmark run: no task, no ground truth, no verdict. Its log is written to
+`logs/free/` (never `logs/` itself), so scoring and the task-run history never see it; it is listed
+separately under **Free sessions**.
