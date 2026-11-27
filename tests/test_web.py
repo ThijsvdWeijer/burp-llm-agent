@@ -1,4 +1,4 @@
-"""Tests for the local web UI backend: approver, event hook, start/limits, history, local-only guards."""
+"""Tests for the web UI backend: approver, event hook, start/limits, history, host/origin guards."""
 
 from __future__ import annotations
 
@@ -26,11 +26,11 @@ from src.web.runs import RunManager, RunSession, StartError, applied_limits, res
 from src.web.server import create_app
 from test_agent import FakeLLM, FakeMCP, http1, reply, tool_call, SETTINGS  # noqa: E402
 
-BASE = "http://127.0.0.1:8000"
+BASE = "http://192.168.1.10:8000"
 
 
 def setUpModule() -> None:
-	patcher = patch.multiple(config, **SETTINGS, WEB_TARGETS={
+	patcher = patch.multiple(config, **SETTINGS, WEB_HOST="192.168.1.10", WEB_TARGETS={
 		"dvwa": {"label": "DVWA", "auth_mode": "dvwa", "host": "127.0.0.1", "port": 8080, "https": False},
 		"juice-shop": {"label": "Juice", "auth_mode": "none", "host": "127.0.0.1", "port": 3000, "https": False},
 	})
@@ -150,11 +150,12 @@ class ApiTests(unittest.TestCase):
 		self.client = TestClient(create_app(self.manager), base_url=BASE)
 		self.addCleanup(self.client.close)
 
-	def test_local_only_guards(self) -> None:
+	def test_only_its_own_host_and_origin_are_served(self) -> None:
+		self.assertEqual(self.client.get("/api/tasks", headers={"host": "127.0.0.1:8000"}).status_code, 403)
 		self.assertEqual(self.client.get("/api/tasks", headers={"host": "evil.example"}).status_code, 403)
 		self.assertEqual(self.client.get("/api/tasks", headers={"origin": "http://evil.example"}).status_code, 403)
 		self.assertEqual(self.client.post("/api/runs", content="x", headers={"content-type": "text/plain"}).status_code, 415)
-		self.assertEqual(self.client.get("/api/tasks", headers={"origin": "http://localhost:5173"}).status_code, 200)
+		self.assertEqual(self.client.get("/api/tasks", headers={"origin": BASE}).status_code, 200)
 
 	def test_config_endpoints_are_read_only_and_leak_no_cookies(self) -> None:
 		self.assertTrue(self.client.get("/api/tasks").json()[0]["complexity"])

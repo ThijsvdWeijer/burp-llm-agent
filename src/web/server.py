@@ -1,4 +1,4 @@
-"""FastAPI app for the local web UI. PoC: bound to 127.0.0.1, no accounts, not for production."""
+"""FastAPI app for the web UI. PoC: plain HTTP on config.WEB_HOST, no login, not for production."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from src.tasks import TaskError, load_tasks
 from src.web import history
 from src.web.runs import LIMIT_FIELDS, FreeSession, RunManager, StartError, target_allowed
 
-LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 DIST = Path(__file__).resolve().parents[2] / "webui" / "dist"
 
 
@@ -80,11 +79,11 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
 
 	@app.middleware("http")
 	async def local_only(request: Request, call_next):  # type: ignore[no-untyped-def]
-		"""Defence against DNS rebinding / drive-by pages: loopback Host and Origin only, JSON bodies only."""
-		if _hostname(request.headers.get("host", "")) not in LOCAL_HOSTS:
-			return JSONResponse({"detail": "this UI only answers on 127.0.0.1/localhost"}, status_code=403)
+		"""Defence against DNS rebinding / drive-by pages: only our own Host and Origin, JSON bodies only."""
+		if _hostname(request.headers.get("host", "")) != config.WEB_HOST:
+			return JSONResponse({"detail": f"open this UI on http://{config.WEB_HOST}"}, status_code=403)
 		origin = request.headers.get("origin")
-		if origin and _hostname(origin) not in LOCAL_HOSTS:
+		if origin and _hostname(origin) != config.WEB_HOST:
 			return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
 		if request.method in ("POST", "PUT", "DELETE") and request.url.path.startswith("/api/"):
 			if request.method != "DELETE" and "application/json" not in request.headers.get("content-type", ""):

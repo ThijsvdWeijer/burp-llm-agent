@@ -225,37 +225,31 @@ mode, where ending without a tool call is normal.
 
 `python -m unittest discover tests` (or `pytest`, if installed)
 
-## Web UI (local only, PoC)
+## Web UI (PoC)
 
 A browser front end next to the CLI: pick a task, model and target, watch the run live, approve or
 reject each traffic-sending action, and review/judge past runs. It drives the **same** `Agent`, so the
 same checks (argument parsing, tool allowed, Burp scope, egress allowlist, request limits) and the same
 approval gate apply. The CLI is unchanged.
 
-> **Local only.** The backend binds to `127.0.0.1` (the host is not configurable), rejects non-loopback
-> `Host`/`Origin` headers, and has no authentication. It is a proof of concept, not production software.
-> Never expose it on a network. The UI cannot widen scope, the allowlist or the limits (it can only
-> lower limits), cannot skip approval, and never shows a session cookie value, only that one is attached.
+> **No login, plain HTTP.** Anyone who can reach the address can start runs, approve requests and read
+> run logs. Use it only on a lab network you trust. It is a proof of concept, not production software.
+> The UI cannot widen scope, the allowlist or the limits (it can only lower limits), cannot skip
+> approval, and never shows a session cookie value, only that one is attached.
 
-Start the backend (needs Burp with the MCP server and your model server running, as for the CLI):
+Set `WEB_HOST` in `config_local.py` to the IP of the machine running it (default in `config.py`:
+`192.168.178.92`). Then, with Burp (MCP server on) and your model server running as for the CLI:
 
 ```
 pip install -r requirements.txt
-python -m src.web            # http://127.0.0.1:8000
+cd webui && npm install && npm run build && cd ..     # again after any frontend change
+python -m src.web                                     # http://<WEB_HOST>:8000
 ```
-
-Start the frontend in a second terminal:
-
-```
-cd webui && npm install && npm run dev     # http://127.0.0.1:5173 (proxies /api to the backend)
-```
-
-(or `npm run build`, after which the backend itself serves `webui/dist` at http://127.0.0.1:8000.)
 
 End to end against DVWA:
 
 1. Start DVWA, Burp (MCP server on, scope set), and your model; set `TARGET_HOST`/`TARGET_PORT` in `config_local.py`.
-2. Open the UI, choose a task (e.g. `sqli-low`), a model, target **DVWA**, optionally tighten the limits, press **Start run**.
+2. Open `http://<WEB_HOST>:8000`, choose a task (e.g. `sqli-low`), a model, target **DVWA**, optionally tighten the limits, press **Start run**.
 3. The run logs in to DVWA, then streams model text, each proposed call, its three check results and the
    filtered tool response. A request that needs approval shows an **Approval card**; the run is paused until you click Approve/Reject.
 4. When it finishes, open **Run history**, read the timeline and mark the run pass / fail / needs-investigation.

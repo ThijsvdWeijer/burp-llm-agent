@@ -181,7 +181,11 @@ try:
 except NameError:
 	ALLOWED_HOSTS = [f"{TARGET_HOST}:{TARGET_PORT}"]
 
-# ──────────────────────────── Web UI (src/web/; local only, see README) ────────────────────────────
+# ──────────────────────────── Web UI (src/web/; no login, see README) ────────────────────────────
+try:
+	WEB_HOST
+except NameError:
+	WEB_HOST = "192.168.178.92"  # IP of the machine running the web UI; it is served on http://WEB_HOST:8000
 FREE_LOG_DIR = LOG_DIR / "free"  # free (ad-hoc) sessions: a subfolder, so scoring (LOG_DIR/*.json) never sees them
 # The web UI can only pick from these; it cannot add hosts. A target that is not also on
 # ALLOWED_HOSTS above is still blocked by the egress allowlist, exactly as in the CLI.

@@ -91,7 +91,7 @@ export default function App() {
           </div>
           <button className="profile" onClick={() => go({ name: "settings" })}>
             <span className="avatar">LO</span>
-            <span className="profile-info"><strong>Local operator</strong><span>127.0.0.1 only</span></span>
+            <span className="profile-info"><strong>Local operator</strong><span>No login</span></span>
             <Icon name="sliders" size={18} />
           </button>
         </div>
@@ -108,7 +108,7 @@ export default function App() {
             <span className="lock-icon">
               <svg width="12" height="13" viewBox="0 0 12 13" fill="none"><rect x="2" y="6" width="8" height="6" rx="1.5" stroke="currentColor" /><path d="M3.5 6V3.5a2.5 2.5 0 0 1 5 0V6" stroke="currentColor" /></svg>
             </span>
-            Local only
+            HTTP · no login
           </span>
         </header>
 
@@ -129,7 +129,7 @@ export default function App() {
         </div>
         <footer className="footer">
           <span>SECURANCE / Security intelligence, human judgment.</span>
-          <span>Local PoC · not for production</span>
+          <span>PoC · not for production</span>
         </footer>
       </main>
 
