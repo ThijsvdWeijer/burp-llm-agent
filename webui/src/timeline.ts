@@ -23,7 +23,7 @@ export function buildTimeline(events: RunEvent[]): { items: TimelineItem[]; stat
   for (const e of events) {
     switch (e.type) {
       case "run_started":
-        items.push({ kind: "divider", text: `Run ${e.index + 1} of ${e.count} · ${e.task_id} · ${e.model}` });
+        items.push({ kind: "divider", text: `Run ${e.index + 1} of ${e.count} · ${e.task_id} · ${e.model}${e.skill ? ` · skill: ${e.skill}` : ""}` });
         break;
       case "ready":
         ready = true;

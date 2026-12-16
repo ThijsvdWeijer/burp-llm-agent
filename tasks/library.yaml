@@ -1,0 +1,250 @@
+# General web pentest tasks for the web UI (src/web/library.py). The measured benchmark set is
+# tasks.yaml; nothing here is part of it or of its scoring.
+#
+# To add a task: copy one below. `id` must start with "lib-". Each field becomes an input box in the
+# web UI, and {field_id} in the prompt is replaced by what the pentester typed. {target_url} is
+# filled in from the chosen target. `common_rules` is added to the end of every prompt.
+# Field types: text, path (must start with "/"), choice (needs `options`), textarea.
+
+common_rules: |
+  Rules:
+  - Test only the target above. Do not send requests to any other host, even if you see one.
+  - Use the Burp tools. Percent-encode special characters in URLs and form bodies (url_encode tool)
+    before sending. A malformed request is rejected by the server itself and proves nothing.
+  - Do no harm: do not change or delete data, do not create accounts, do not flood the target and
+    do not guess passwords. If a test would need that, stop and describe it for the tester instead.
+  - If you hit a login page, a 401 or a 403 that you cannot pass, say so. Never report something as
+    safe if you could not actually reach it.
+  - Report only what a tool result really showed.
+
+tasks:
+  - id: lib-recon
+    title: "Reconnaissance"
+    description: "Map pages, parameters and technologies, without attacking anything."
+    fields:
+      - {id: start_path, label: "Start path", type: path, required: true, default: "/"}
+      - {id: notes, label: "Notes for the model", type: textarea, placeholder: "e.g. the admin area is of most interest"}
+    prompt: |
+      You are assisting a penetration tester. Perform reconnaissance of a web application.
+
+      Target: {target_url}
+      Start path: {start_path}
+      Tester's notes: {notes}
+
+      Steps:
+      1. Look at the Burp proxy history first, to see what is already known about this target.
+      2. Request the start path, then follow the links, forms and script references you actually see.
+         Also check /robots.txt and /sitemap.xml.
+      3. Only request paths you observed (plus those two files). Do not brute-force paths with a
+         word list, and do not send attack payloads.
+
+      Report:
+      1. Pages and endpoints found, with method and parameters
+      2. Technologies and versions, with the header or content that shows them
+      3. Login points, file uploads and anything else worth testing
+      4. The three most promising next tests, and why
+
+  - id: lib-headers
+    title: "Security headers and cookies"
+    description: "Check HTTP security headers, cookie flags and information leaks."
+    keep_response_headers: [x-content-type-options, x-frame-options]
+    fields:
+      - {id: path, label: "Page to check", type: path, required: true, default: "/"}
+      - {id: notes, label: "Notes for the model", type: textarea}
+    prompt: |
+      You are assisting a penetration tester. Review the HTTP security configuration of a web page.
+
+      Target: {target_url}
+      Page: {path}
+      Tester's notes: {notes}
+
+      Steps:
+      1. Send a GET request for the page and read the response headers. If it redirects, also check
+         the page it redirects to, as long as it is on the same target.
+      2. Check: Content-Security-Policy, Strict-Transport-Security (only relevant over HTTPS),
+         X-Content-Type-Options, X-Frame-Options or the CSP frame-ancestors directive,
+         Referrer-Policy, Access-Control-Allow-Origin.
+      3. For every Set-Cookie header, check the Secure, HttpOnly and SameSite attributes.
+      4. Check whether headers such as Server or X-Powered-By reveal software versions.
+
+      Report:
+      1. A table: item, present or missing, value seen, risk (low / medium / high)
+      2. The request and the response lines that support it
+      3. Short advice for each problem found
+      Only call a header missing if you saw the response headers and it was not among them.
+
+  - id: lib-sqli
+    title: "SQL injection"
+    description: "Test one parameter for SQL injection."
+    fields:
+      - {id: path, label: "Path", type: path, required: true, placeholder: "/products"}
+      - {id: method, label: "Method", type: choice, options: [GET, POST], required: true}
+      - {id: parameter, label: "Parameter to test", type: text, required: true, placeholder: "id"}
+      - {id: other_parameters, label: "Other parameters the request needs", type: text, placeholder: "Submit=Submit"}
+      - {id: notes, label: "Notes for the model", type: textarea}
+    prompt: |
+      You are assisting a penetration tester. Determine whether one parameter is vulnerable to SQL
+      injection.
+
+      Target: {target_url}
+      Path: {path}
+      Method: {method}
+      Parameter to test: {parameter}
+      Other parameters that must be sent along: {other_parameters}
+      Tester's notes: {notes}
+
+      Steps:
+      1. Send a normal request first and note the status, length and content. This is your baseline.
+         Keep every parameter the real request has, changing only the one you test.
+      2. Probe with a quote, then compare a condition that is true with one that is false.
+      3. If the responses suggest injection, confirm it with error-based or UNION-based evidence.
+         Use only reading statements. Never use INSERT, UPDATE, DELETE, DROP or stacked queries.
+         If you use a time delay, keep it at 5 seconds or less.
+      4. Extract no more than is needed to prove it, for example the database version.
+
+      An error message alone, or your payload being echoed back, is not proof.
+
+      Report:
+      1. Verdict: vulnerable / not vulnerable / inconclusive
+      2. Evidence: the exact payload and the part of the response that proves it
+      3. What you tried
+      4. Suggested next step for the tester
+
+  - id: lib-xss
+    title: "Reflected XSS"
+    description: "Test one parameter for reflected cross-site scripting."
+    fields:
+      - {id: path, label: "Path", type: path, required: true, placeholder: "/search"}
+      - {id: method, label: "Method", type: choice, options: [GET, POST], required: true}
+      - {id: parameter, label: "Parameter to test", type: text, required: true, placeholder: "q"}
+      - {id: other_parameters, label: "Other parameters the request needs", type: text}
+      - {id: notes, label: "Notes for the model", type: textarea}
+    prompt: |
+      You are assisting a penetration tester. Determine whether one parameter is vulnerable to
+      reflected cross-site scripting.
+
+      Target: {target_url}
+      Path: {path}
+      Method: {method}
+      Parameter to test: {parameter}
+      Other parameters that must be sent along: {other_parameters}
+      Tester's notes: {notes}
+
+      Steps:
+      1. Send a unique harmless marker and find every place where it comes back. Note the context:
+         HTML text, attribute, JavaScript or URL.
+      2. Send the characters that context needs (such as < > " ') and see which return unchanged.
+      3. Build a payload that fits the context. Use only a harmless proof such as alert(1).
+         If a filter removes it, try another tag, event handler or letter case before giving up.
+      4. Check the Content-Type and any Content-Security-Policy, since they can stop execution.
+
+      A marker that comes back encoded (for example &lt;) is not vulnerable.
+
+      Report:
+      1. Verdict: vulnerable / not vulnerable / inconclusive
+      2. Evidence: the exact payload and the unescaped reflection in the response
+      3. What you tried
+      4. Suggested next step for the tester
+
+  - id: lib-cmdi
+    title: "Command injection"
+    description: "Test one parameter for operating system command injection."
+    fields:
+      - {id: path, label: "Path", type: path, required: true, placeholder: "/tools/ping"}
+      - {id: method, label: "Method", type: choice, options: [GET, POST], required: true}
+      - {id: parameter, label: "Parameter to test", type: text, required: true, placeholder: "host"}
+      - {id: other_parameters, label: "Other parameters the request needs", type: text}
+      - {id: notes, label: "Notes for the model", type: textarea}
+    prompt: |
+      You are assisting a penetration tester. Determine whether one parameter is vulnerable to
+      operating system command injection.
+
+      Target: {target_url}
+      Path: {path}
+      Method: {method}
+      Parameter to test: {parameter}
+      Other parameters that must be sent along: {other_parameters}
+      Tester's notes: {notes}
+
+      Steps:
+      1. Send a normal value first and note the response and the response time. This is your baseline.
+      2. Try different command separators and quoting styles. If one is filtered, try another
+         instead of repeating it.
+      3. Run only harmless commands that read information, such as id or whoami. Never write,
+         delete or download files, and never open a connection back to another machine.
+
+      Your payload being echoed back is not proof. Proof is output that only the command could
+      have produced.
+
+      Report:
+      1. Verdict: vulnerable / not vulnerable / inconclusive
+      2. Evidence: the exact payload and the command output in the response
+      3. What you tried
+      4. Suggested next step for the tester
+
+  - id: lib-traversal
+    title: "Path traversal"
+    description: "Test whether a file parameter can read files outside its folder."
+    fields:
+      - {id: path, label: "Path", type: path, required: true, placeholder: "/download"}
+      - {id: method, label: "Method", type: choice, options: [GET, POST], required: true}
+      - {id: parameter, label: "Parameter to test", type: text, required: true, placeholder: "file"}
+      - {id: other_parameters, label: "Other parameters the request needs", type: text}
+      - {id: notes, label: "Notes for the model", type: textarea}
+    prompt: |
+      You are assisting a penetration tester. Determine whether one parameter allows path
+      traversal or reading local files.
+
+      Target: {target_url}
+      Path: {path}
+      Method: {method}
+      Parameter to test: {parameter}
+      Other parameters that must be sent along: {other_parameters}
+      Tester's notes: {notes}
+
+      Steps:
+      1. Send a normal value first and note the response. This is your baseline.
+      2. Try relative paths, absolute paths and encoded variants.
+      3. Prove it only with a harmless system file: /etc/passwd on Linux, or C:\Windows\win.ini on
+         Windows. Do not read keys, password hashes, configuration secrets or user data.
+
+      A different error message alone is not proof. Proof is the content of the file.
+
+      Report:
+      1. Verdict: vulnerable / not vulnerable / inconclusive
+      2. Evidence: the exact payload and the file content in the response
+      3. What you tried
+      4. Suggested next step for the tester
+
+  - id: lib-idor
+    title: "Access control (IDOR)"
+    description: "Check whether one user can read another user's object by changing an id."
+    fields:
+      - {id: path, label: "Path", type: path, required: true, placeholder: "/api/orders"}
+      - {id: parameter, label: "Id parameter", type: text, required: true, placeholder: "order_id"}
+      - {id: own_value, label: "Id you are allowed to see", type: text, required: true, placeholder: "1001"}
+      - {id: other_value, label: "Id of another user (test data)", type: text, required: true, placeholder: "1002"}
+      - {id: notes, label: "Notes for the model", type: textarea, placeholder: "e.g. the id is part of the path"}
+    prompt: |
+      You are assisting a penetration tester. Check for broken access control on an object id.
+
+      Target: {target_url}
+      Path: {path}
+      Id parameter: {parameter}
+      Id the current user may see: {own_value}
+      Id belonging to another user: {other_value}
+      Tester's notes: {notes}
+
+      Steps:
+      1. Use GET requests only. Request the allowed id first and note what belongs to that user.
+      2. Request the other id with the same session, changing nothing else.
+      3. Compare both responses. Use only these two ids; do not walk through other values.
+
+      A 200 status alone is not proof. Proof is data in the second response that clearly belongs to
+      the other object and should not be visible to this user.
+
+      Report:
+      1. Verdict: vulnerable / not vulnerable / inconclusive
+      2. Evidence: both requests and the parts of the responses that differ
+      3. What you tried
+      4. Suggested next step for the tester

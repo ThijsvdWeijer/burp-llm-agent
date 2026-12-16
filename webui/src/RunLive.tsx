@@ -61,6 +61,7 @@ export function RunLive({ session, onDone, onOpenLog }: { session: SessionSummar
         {!finished && <span className="live-dot" />}
         <strong>{isFree ? "Free session" : req.task_id}</strong>{isFree && <span className="badge warn">NOT SCORED</span>}
         <span className="badge">{req.model}</span>
+        {req.project && <span className="badge">{req.project}</span>}
         <span className="badge">{req.target}</span>
         {cookieAttached !== null && <span className="badge">{cookieAttached ? "🔒 session cookie attached" : "no session cookie"}</span>}
         {pending > 0 && <span className="badge warn">{pending} awaiting approval</span>}

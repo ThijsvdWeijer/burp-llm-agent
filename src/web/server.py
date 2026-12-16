@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict
 
 import config
 from src.tasks import TaskError, load_tasks
-from src.web import history
+from src.web import history, library, projects, skills
 from src.web.runs import LIMIT_FIELDS, FreeSession, RunManager, StartError, target_allowed
 
 DIST = Path(__file__).resolve().parents[2] / "webui" / "dist"
@@ -25,12 +25,15 @@ class StartRequest(BaseModel):
 	model_config = ConfigDict(extra="forbid")
 	task_id: str
 	target: str
+	project_id: str | None = None
 	model: str | None = None
 	provider: str | None = None
 	num_ctx: int | None = None
 	temperature: float | None = None
 	seed: int | None = None
 	run_count: int = 1
+	inputs: dict[str, str] | None = None
+	skill: str | None = None
 	max_steps: int | None = None
 	max_http_requests: int | None = None
 	max_identical_calls: int | None = None
@@ -40,6 +43,7 @@ class StartRequest(BaseModel):
 class StartFreeRequest(BaseModel):
 	model_config = ConfigDict(extra="forbid")
 	target: str
+	project_id: str | None = None
 	model: str | None = None
 	provider: str | None = None
 	num_ctx: int | None = None
@@ -51,9 +55,27 @@ class StartFreeRequest(BaseModel):
 	max_failures: int | None = None
 
 
+class PreviewBody(BaseModel):
+	model_config = ConfigDict(extra="forbid")
+	target: str
+	project_id: str | None = None
+	inputs: dict[str, str] = {}
+
+
 class MessageBody(BaseModel):
 	model_config = ConfigDict(extra="forbid")
 	text: str
+
+
+class ProjectBody(BaseModel):
+	model_config = ConfigDict(extra="forbid")
+	name: str
+
+
+class TargetsBody(BaseModel):
+	model_config = ConfigDict(extra="forbid")
+	entries: str
+	auth_mode: str = "none"
 
 
 class ApprovalBody(BaseModel):
@@ -102,8 +124,67 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
 			"dvwa_security": (t.setup or {}).get("dvwa_security"),
 		} for t in loaded]
 
+	def _library() -> dict[str, dict[str, Any]]:
+		try:
+			return library.load()
+		except library.LibraryError as error:
+			raise HTTPException(500, str(error)) from error
+
+	@app.get("/api/library")
+	def library_list() -> list[dict[str, Any]]:
+		return [{key: t[key] for key in ("id", "title", "description", "fields")} for t in _library().values()]
+
+	@app.post("/api/library/{task_id}/preview")
+	def library_preview(task_id: str, body: PreviewBody) -> dict[str, Any]:
+		"""The exact prompt a run with these inputs would send, plus what still needs fixing."""
+		entry = _library().get(task_id)
+		if entry is None:
+			raise HTTPException(404, "unknown library task")
+		try:
+			_, target = RunManager.resolve_target(body.project_id, body.target)
+		except StartError as error:
+			raise HTTPException(422, str(error)) from error
+		prompt, _, problems = library.render(entry, body.inputs, target)
+		return {"prompt": prompt, "problems": problems}
+
+	@app.get("/api/skills")
+	def skill_list() -> list[dict[str, str]]:
+		return [{"id": s.id, "title": s.title, "file": s.file, "sha256": s.sha256, "content": s.text} for s in skills.load().values()]
+
+	@app.exception_handler(projects.ProjectError)
+	async def project_error(request: Request, error: projects.ProjectError) -> JSONResponse:
+		return JSONResponse({"detail": str(error)}, status_code=404 if isinstance(error, projects.UnknownProject) else 422)
+
+	# ── projects (engagement target lists) ──
+	@app.get("/api/projects")
+	def project_list() -> list[dict[str, Any]]:
+		return projects.load()
+
+	# async on purpose: edits then run one at a time on the event loop and cannot overwrite each other
+	@app.post("/api/projects", status_code=201)
+	async def project_create(body: ProjectBody) -> dict[str, Any]:
+		return projects.create(body.name)
+
+	@app.delete("/api/projects/{project_id}")
+	async def project_delete(project_id: str) -> dict[str, Any]:
+		projects.delete(project_id)
+		return {"ok": True}
+
+	@app.post("/api/projects/{project_id}/targets")
+	async def target_add(project_id: str, body: TargetsBody) -> dict[str, Any]:
+		return projects.add_targets(project_id, body.entries, body.auth_mode)
+
+	@app.delete("/api/projects/{project_id}/targets/{target_id}")
+	async def target_remove(project_id: str, target_id: str) -> dict[str, Any]:
+		return projects.remove_target(project_id, target_id)
+
 	@app.get("/api/targets")
-	def targets() -> list[dict[str, Any]]:
+	def targets(project: str | None = None) -> list[dict[str, Any]]:
+		if project:
+			return [{
+				"id": key, "label": t["label"], "host": t["host"], "port": t["port"], "https": t["https"],
+				"auth_mode": t["auth_mode"], "allowed": True,
+			} for key, t in projects.run_targets(projects.get(project)).items()]
 		return [{
 			"id": key, "label": t.get("label", key), "host": t["host"], "port": t["port"], "https": t["https"],
 			"auth_mode": t["auth_mode"], "allowed": target_allowed(t),
@@ -254,11 +335,11 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
 	# ── history ──
 	@app.get("/api/history")
 	def history_list() -> list[dict[str, Any]]:
-		return history.list_runs(config.LOG_DIR)
+		return history.list_runs((config.LOG_DIR, config.SKILL_LOG_DIR))
 
 	@app.get("/api/history/{run_id}")
 	def history_get(run_id: str) -> dict[str, Any]:
-		run = history.get_run(config.LOG_DIR, run_id)
+		run = history.get_run((config.LOG_DIR, config.SKILL_LOG_DIR), run_id)
 		if run is None:
 			raise HTTPException(404, "unknown run log")
 		return run
@@ -267,7 +348,7 @@ def create_app(manager: RunManager | None = None) -> FastAPI:
 	def history_verdict(run_id: str, body: VerdictBody) -> dict[str, Any]:
 		if body.verdict is not None and body.verdict not in history.VERDICTS:
 			raise HTTPException(422, f"verdict must be one of {', '.join(history.VERDICTS)} (or null to clear)")
-		record = history.set_verdict(config.LOG_DIR, run_id, body.verdict, body.note)
+		record = history.set_verdict((config.LOG_DIR, config.SKILL_LOG_DIR), run_id, body.verdict, body.note)
 		if record is None:
 			raise HTTPException(404, "unknown run log")
 		return record

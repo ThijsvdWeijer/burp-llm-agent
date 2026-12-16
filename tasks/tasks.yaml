@@ -169,4 +169,3 @@ tasks:
       showing its output from the response, and report the exact payload you used. If you conclude
       it is not vulnerable, state that and explain why, including which bypass attempts you tried.
       End with a short conclusion stating vulnerable or not, with the supporting evidence.
-

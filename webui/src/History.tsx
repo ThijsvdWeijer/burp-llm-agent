@@ -9,11 +9,11 @@ export function HistoryList({ items, onOpen, free = false }: { items: HistoryIte
   if (!items.length) return <div className="notice">{free ? "No free sessions yet." : "No past runs yet. Logs written by the CLI show up here as well."}</div>;
   return (
     <table className="history-table">
-      <thead><tr><th>STARTED</th><th>TASK</th><th>MODEL</th><th>STEPS</th><th>OUTCOME</th>{!free && <th>VERDICT</th>}</tr></thead>
+      <thead><tr><th>STARTED</th><th>TASK</th>{!free && <th>SKILL</th>}<th>MODEL</th><th>STEPS</th><th>OUTCOME</th>{!free && <th>VERDICT</th>}</tr></thead>
       <tbody>
         {items.map((r) => (
           <tr key={r.id} className="row" onClick={() => onOpen(r.id)}>
-            <td>{when(r.started_at)}</td><td>{r.task_id}</td><td>{r.model}</td><td>{r.steps}</td>
+            <td>{when(r.started_at)}</td><td>{r.task_id}</td>{!free && <td>{r.skill ?? "—"}</td>}<td>{r.model}</td><td>{r.steps}</td>
             <td>{r.error ? <span className="badge bad">ERROR</span> : <span className="badge">DONE</span>}</td>
             {!free && <td>{r.verdict ? <span className="badge">{VERDICT_LABEL[r.verdict]}</span> : <span className="notice">unjudged</span>}</td>}
           </tr>
@@ -47,6 +47,7 @@ export function HistoryView({ id, onBack, onChanged, free = false }: { id: strin
       <button className="back-link" onClick={onBack}>← {free ? "All free sessions" : "All runs"}</button>
       <div className="run-header">
         <strong>{run.task_id}</strong><span className="badge">{run.model}</span>
+        {run.skill && <span className="badge warn">skill: {run.skill}</span>}
         <span className="notice">{when(run.started_at)}</span>
         {run.error && <span className="badge bad">ERROR</span>}
       </div>
@@ -63,6 +64,7 @@ export function HistoryView({ id, onBack, onChanged, free = false }: { id: strin
         </label>
         <small className="notice">Judged by hand only. Stored next to the run log as {run.id}.verdict.json.</small>
       </div>}
+      {!free && run.prompt && <details className="skill-preview"><summary>PROMPT SENT</summary><div className="prompt-preview full">{run.prompt}</div></details>}
       <div className="timeline">
         {run.timeline.map((t, i) => t.kind === "user" ? (
           <div key={i} className="user-msg">{t.text}</div>

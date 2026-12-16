@@ -12,7 +12,7 @@ export function SettingsView() {
   return (
     <>
       <div className="note-box" style={{ marginTop: 0, marginBottom: 16 }}>
-        Read-only. These come from config.py / config_local.py; the web UI cannot widen scope, the egress allowlist, the limits, or approval.
+        Read-only. These come from config.py / config_local.py. The allowlist below applies when no project is selected; a project uses its own target list.
       </div>
       <div className="panel"><h3>MODEL</h3>
         {row("Provider", s.provider)}{row("Default model", s.model)}{row("Context size", s.num_ctx)}{row("Ollama URL", s.ollama_url)}

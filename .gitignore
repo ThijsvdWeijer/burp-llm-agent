@@ -27,3 +27,7 @@ config_local.py
 # web UI
 webui/node_modules/
 webui/dist/
+
+# web UI projects (client target addresses)
+projects.json
+projects.json.tmp

@@ -5,8 +5,9 @@ import { RunStart } from "./RunStart";
 import { RunLive } from "./RunLive";
 import { HistoryList, HistoryView } from "./History";
 import { SettingsView } from "./SettingsView";
+import { ProjectsView } from "./ProjectsView";
 
-type View = { name: "new" } | { name: "new-free" } | { name: "live" } | { name: "history"; id?: string } | { name: "free-history"; id?: string } | { name: "settings" };
+type View = { name: "new" } | { name: "new-free" } | { name: "live" } | { name: "history"; id?: string } | { name: "free-history"; id?: string } | { name: "projects" } | { name: "settings" };
 
 export default function App() {
   const [view, setView] = useState<View>({ name: "new" });
@@ -40,7 +41,7 @@ export default function App() {
   }, []);
 
   const go = (v: View) => { setView(v); setSidebarOpen(false); };
-  const crumb = { new: "New run", "new-free": "New session", live: session?.mode === "free" ? "Live session" : "Live run", "free-history": view.name === "free-history" && view.id ? "Session log" : "Free sessions", history: view.name === "history" && view.id ? "Run review" : "Run history", settings: "Settings" }[view.name];
+  const crumb = { new: "New run", "new-free": "New session", live: session?.mode === "free" ? "Live session" : "Live run", "free-history": view.name === "free-history" && view.id ? "Session log" : "Free sessions", history: view.name === "history" && view.id ? "Run review" : "Run history", projects: "Projects", settings: "Settings" }[view.name];
 
   return (
     <div className="app-shell">
@@ -63,6 +64,8 @@ export default function App() {
             <Icon name="history" size={19} /><span>Run history</span><span className="new-tag">{history.length}</span></button>
           <button className={view.name === "free-history" ? "selected" : ""} onClick={() => { refreshHistory(); go({ name: "free-history" }); }}>
             <Icon name="chat" size={19} /><span>Free sessions</span><span className="new-tag">{freeHistory.length}</span></button>
+          <button className={view.name === "projects" ? "selected" : ""} onClick={() => go({ name: "projects" })}>
+            <Icon name="target" size={19} /><span>Projects</span></button>
           <button className={view.name === "settings" ? "selected" : ""} onClick={() => go({ name: "settings" })}>
             <Icon name="sliders" size={19} /><span>Settings</span></button>
         </nav>
@@ -125,6 +128,7 @@ export default function App() {
           {view.name === "history" && (view.id
             ? <HistoryView id={view.id} onBack={() => go({ name: "history" })} onChanged={refreshHistory} />
             : <HistoryList items={history} onOpen={(id) => go({ name: "history", id })} />)}
+          {view.name === "projects" && <ProjectsView />}
           {view.name === "settings" && <SettingsView />}
         </div>
         <footer className="footer">
@@ -140,10 +144,10 @@ export default function App() {
             <span className="modal-symbol"><Icon name="shield" size={28} /></span>
             <div className="eyebrow">RULES OF ENGAGEMENT</div>
             <h2>Stay within scope.</h2>
-            <p>Use Securance only against the lab targets (DVWA, OWASP Juice Shop). Every traffic-sending action needs your approval.</p>
+            <p>Use Securance only against systems you are authorized to test. Every traffic-sending action needs your approval.</p>
             <ul>
               <li><Icon name="check" size={17} />Burp scope, egress allowlist and limits always apply</li>
-              <li><Icon name="check" size={17} />This UI cannot widen them or skip approval</li>
+              <li><Icon name="check" size={17} />Add only in-scope targets to a project</li>
               <li><Icon name="check" size={17} />Session cookie values are never shown</li>
             </ul>
             <div className="coming-soon">You stay in control.<span>Nothing is sent until you press Approve.</span></div>

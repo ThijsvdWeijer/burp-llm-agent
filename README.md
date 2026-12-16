@@ -234,7 +234,7 @@ approval gate apply. The CLI is unchanged.
 
 > **No login, plain HTTP.** Anyone who can reach the address can start runs, approve requests and read
 > run logs. Use it only on a lab network you trust. It is a proof of concept, not production software.
-> The UI cannot widen scope, the allowlist or the limits (it can only lower limits), cannot skip
+> The UI cannot change Burp's scope or raise the limits (it can only lower them), cannot skip
 > approval, and never shows a session cookie value, only that one is attached.
 
 Set `WEB_HOST` in `config_local.py` to the IP of the machine running it (default in `config.py`:
@@ -255,8 +255,36 @@ End to end against DVWA:
 4. When it finishes, open **Run history**, read the timeline and mark the run pass / fail / needs-investigation.
    The verdict is saved next to the log as `<log>.verdict.json` (manual only; scoring ignores these files).
 
-Targets come from `config.WEB_TARGETS` (DVWA and OWASP Juice Shop). A target must also be on
-`ALLOWED_HOSTS`, otherwise the egress allowlist blocks it, exactly as in the CLI. Only one run can be active at a time.
+Without a project, targets come from `config.WEB_TARGETS` (DVWA and OWASP Juice Shop) and must be on
+`ALLOWED_HOSTS`, as in the CLI. Only one run or session can be active at a time.
+
+### General tasks and input fields
+
+Besides the DVWA benchmark tasks, **New run** offers general web pentest tasks: reconnaissance,
+security headers and cookies, SQL injection, reflected XSS, command injection, path traversal and
+access control (IDOR). Pick one, choose a target, fill in the fields (path, parameter, ...) and check
+the prompt preview; that exact text is sent to the model. Your inputs are logged with the run.
+
+They live in `tasks/library.yaml`, which also explains how to add one. They are not part of the
+benchmark set, so `score.py` skips their logs. A target other than DVWA that needs a login still takes
+its cookie from `TARGET_COOKIES` in `config_local.py`; with DVWA, the security level comes from there too.
+
+### Skills
+
+Every `.md` file in `skills/` appears in the **Skill** dropdown (default: none). The chosen file is added
+to the conversation before the task prompt, and the run log records its name, path and SHA-256, so two
+runs can be checked for using the same version. A run with a skill is logged to `logs/skills/`, not
+`logs/`, so it is never counted together with runs without one. It still shows in **Run history**.
+Scoring per skill does not exist yet.
+
+### Projects (target lists per engagement)
+
+**Projects** in the sidebar: create one per engagement and add its targets, one per line (`10.10.1.5`,
+`10.10.1.6:8080`, `https://app.example.test`; a bare host allows any port; no ranges or wildcards).
+Pick the project when starting a run or session. For that session only, the egress allowlist is exactly
+the project's targets, replacing `ALLOWED_HOSTS`. Burp's scope is the second list: a request must pass
+both. Projects are stored in `projects.json` (gitignored). Since there is no login, anyone who can open
+the UI can edit these lists.
 
 Tests: `python -m pytest tests` (the web tests are in `tests/test_web.py`).
 

@@ -2,7 +2,7 @@
 
 This mirrors main.run_once (same login, same CookieSessionClient, same Agent.create, same
 RunLogger/log format) without touching it. The agent applies every check itself; nothing here
-can skip, widen or reorder them. Limits requested by the UI can only be tightened, never raised.
+can skip or reorder them. Limits requested by the UI can only be tightened, never raised.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from src.mcp_client import BurpMCPClient, exception_messages
 from src.run_logger import RunLogger, redact_secrets
 from src.session_cookies import CookieSessionClient
 from src.tasks import Task, load_task, read_skill
+from src.web import library, projects, skills
 from src.web.approver import WebApprover
 
 # request field -> (config attribute it may only tighten, minimum)
@@ -71,8 +72,9 @@ def resolve_limits(requested: dict[str, Any]) -> dict[str, int]:
 
 
 @contextlib.contextmanager
-def applied_limits(limits: dict[str, int]) -> Iterator[None]:
-	"""Apply the tightened limits to config for the duration of a batch, then restore."""
+def applied_limits(limits: dict[str, Any]) -> Iterator[None]:
+	"""Apply a session's settings (tightened limits and, for a project, its allowlist) to config
+	for its duration, then restore."""
 	saved = {key: getattr(config, key) for key in limits}
 	for key, value in limits.items():
 		setattr(config, key, value)
@@ -100,6 +102,8 @@ class RunSession:
 		self._call_id: int | None = None
 		self._checks: dict[int, list[dict[str, Any]]] = {}
 		self.approver = WebApprover(self.publish, self._approval_context)
+		self.skill: skills.Skill | None = None  # chosen in the web UI; replaces the task's own skill
+		self.inputs: dict[str, str] | None = None  # what the pentester filled in (library tasks)
 
 	# ── event stream ──
 	def publish(self, event: dict[str, Any]) -> None:
@@ -125,6 +129,21 @@ class RunSession:
 	def active(self) -> bool:
 		return self.status in ("starting", "running")
 
+	def _project_metadata(self) -> dict[str, Any]:
+		"""Logged only when a project is used, so other run logs are unchanged."""
+		if not self.request.get("project"):
+			return {}
+		return {"project": self.request["project"], "allowed_hosts": list(config.ALLOWED_HOSTS)}
+
+	def _task_metadata(self) -> dict[str, Any]:
+		"""Logged only when used, so other run logs are unchanged."""
+		data: dict[str, Any] = {}
+		if self.inputs is not None:
+			data["inputs"] = self.inputs
+		if self.skill:
+			data["skill"] = self.skill.metadata()
+		return data
+
 	def summary(self) -> dict[str, Any]:
 		return {
 			"id": self.id, "mode": "task", "status": self.status, "request": self.request, "log_ids": self.log_ids,
@@ -143,7 +162,7 @@ class RunSession:
 		return self._call_id, self._checks.get(self._call_id or 0, []), bool(self._cookies)
 
 	# ── execution ──
-	async def run(self, task: Task, target: dict[str, Any], limits: dict[str, int]) -> None:
+	async def run(self, task: Task, target: dict[str, Any], limits: dict[str, Any]) -> None:
 		self.status = "running"
 		count = self.request["run_count"]
 		try:
@@ -209,13 +228,13 @@ class RunSession:
 		self._call_id = None
 		try:
 			llm = make_llm(args, index)
-			logger = RunLogger(config.LOG_DIR, task.id, llm.model)
-			logger.add_metadata({"llm": llm.describe(), "run_index": index, "prompt": task.prompt, "task": asdict(task), "via": "web-ui"})
-			self.publish({"type": "run_started", "index": index, "count": count, "task_id": task.id, "model": llm.model, "target": req["target"]})
+			logger = RunLogger(config.SKILL_LOG_DIR if self.skill else config.LOG_DIR, task.id, llm.model)
+			logger.add_metadata({"llm": llm.describe(), "run_index": index, "prompt": task.prompt, "task": asdict(task), "via": "web-ui", **self._project_metadata(), **self._task_metadata()})
+			self.publish({"type": "run_started", "index": index, "count": count, "task_id": task.id, "model": llm.model, "target": req["target"], "skill": req.get("skill")})
 			await BurpMCPClient(config.BURP_MCP_URL, config.BURP_SSE_READ_TIMEOUT).check()
 			await llm.check()
 			async with self._open_agent(task, target, llm, logger, task_mode=True) as agent:
-				skill_text = read_skill(task)
+				skill_text = self.skill.text if self.skill else read_skill(task)
 				if skill_text:
 					agent.load_skill(skill_text)
 				output = await agent.run_turn(task.prompt)
@@ -255,7 +274,7 @@ class FreeSession(RunSession):
 	def end(self) -> None:
 		self._inbox.put_nowait(None)
 
-	async def run_free(self, target: dict[str, Any], limits: dict[str, int]) -> None:
+	async def run_free(self, target: dict[str, Any], limits: dict[str, Any]) -> None:
 		self.status = "running"
 		try:
 			with applied_limits(limits):
@@ -283,7 +302,7 @@ class FreeSession(RunSession):
 		try:
 			llm = make_llm(args, 0)
 			logger = RunLogger(config.FREE_LOG_DIR, "free", llm.model)
-			logger.add_metadata({"llm": llm.describe(), "mode": "free", "via": "web-ui"})
+			logger.add_metadata({"llm": llm.describe(), "mode": "free", "via": "web-ui", **self._project_metadata()})
 			self.publish({"type": "run_started", "index": 0, "count": 1, "task_id": "free session", "model": llm.model, "target": req["target"]})
 			await BurpMCPClient(config.BURP_MCP_URL, config.BURP_SSE_READ_TIMEOUT).check()
 			await llm.check()
@@ -325,8 +344,25 @@ class RunManager:
 		return next((s for s in self.sessions.values() if s.active), None)
 
 	def start(self, body: dict[str, Any]) -> RunSession:
-		task = self._task(body.get("task_id"))
-		request, target, limits = self._common(body)
+		task_id = body.get("task_id")
+		entry = self._library_task(task_id)
+		task = None if entry else self._task(task_id)
+		if not entry and body.get("inputs"):
+			raise StartError("this task has no input fields")
+		request, target, overrides = self._common(body)
+		inputs = None
+		if entry:
+			prompt, inputs, problems = library.render(entry, body.get("inputs") or {}, target)
+			if problems:
+				raise StartError("; ".join(problems))
+			task = Task(id=entry["id"], prompt=prompt, complexity="library", title=entry["title"])
+			if entry["keep_response_headers"]:  # headers this task is about must reach the model
+				overrides["DROPPED_RESPONSE_HEADERS"] = config.DROPPED_RESPONSE_HEADERS - set(entry["keep_response_headers"])
+		skill = None
+		if body.get("skill"):
+			skill = skills.load().get(body["skill"])
+			if skill is None:
+				raise StartError(f"unknown skill {body['skill']!r}")
 		run_count = body.get("run_count")
 		if run_count is None:
 			run_count = 1
@@ -334,10 +370,11 @@ class RunManager:
 			raise StartError(f"run_count must be an integer from 1 to {MAX_RUN_COUNT}")
 		if self.active():
 			raise RuntimeError("a run is already in progress")
-		request = {"task_id": task.id, **request, "run_count": run_count}
+		request = {"task_id": task.id, **request, "run_count": run_count, "skill": skill.id if skill else None}
 		session = RunSession(uuid.uuid4().hex[:12], request)
+		session.skill, session.inputs = skill, inputs
 		self.sessions[session.id] = session
-		session.task = asyncio.create_task(session.run(task, target, limits))
+		session.task = asyncio.create_task(session.run(task, target, overrides))
 		return session
 
 	def start_free(self, body: dict[str, Any]) -> FreeSession:
@@ -351,11 +388,37 @@ class RunManager:
 		return session
 
 	@staticmethod
-	def _common(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, int]]:
-		target_key = body.get("target")
-		target = config.WEB_TARGETS.get(target_key)
+	def resolve_target(project_id: str | None, target_key: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+		"""(project or None, target): only a project's own targets, or else config.WEB_TARGETS."""
+		project = None
+		if project_id:
+			try:
+				project = projects.get(project_id)
+			except projects.ProjectError as error:
+				raise StartError(str(error)) from error
+		targets = projects.run_targets(project) if project else config.WEB_TARGETS
+		target = targets.get(target_key)
 		if target is None:
-			raise StartError(f"unknown target {target_key!r}; choose one of {', '.join(config.WEB_TARGETS)}")
+			raise StartError(f"unknown target {target_key!r}; choose one of {', '.join(targets) or '(the project has none)'}")
+		return project, target
+
+	@staticmethod
+	def _library_task(task_id: Any) -> dict[str, Any] | None:
+		"""The library task with this id; None if the id is not a library id."""
+		if not isinstance(task_id, str) or not task_id.startswith(library.PREFIX):
+			return None
+		try:
+			entry = library.load().get(task_id)
+		except library.LibraryError as error:
+			raise StartError(str(error)) from error
+		if entry is None:
+			raise StartError(f"unknown library task {task_id!r}")
+		return entry
+
+	@staticmethod
+	def _common(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+		target_key = body.get("target")
+		project, target = RunManager.resolve_target(body.get("project_id"), target_key)
 		model = body.get("model") or config.MODEL
 		provider = body.get("provider") or config.LLM_PROVIDER
 		if provider not in ("ollama", "openai"):
@@ -376,8 +439,12 @@ class RunManager:
 			"target": target_key, "provider": provider, "model": model, "num_ctx": num_ctx,
 			"temperature": temperature, "seed": seed,
 			"limits": {field: limits[attr] for field, attr in LIMIT_FIELDS.items()},
+			"project": project["name"] if project else None,
 		}
-		return request, target, limits
+		overrides: dict[str, Any] = dict(limits)
+		if project:  # this project's targets, and nothing else, for this session only
+			overrides["ALLOWED_HOSTS"] = projects.allowed_hosts(project)
+		return request, target, overrides
 
 	@staticmethod
 	def _task(task_id: Any) -> Task:

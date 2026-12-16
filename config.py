@@ -187,8 +187,11 @@ try:
 except NameError:
 	WEB_HOST = "192.168.178.92"  # IP of the machine running the web UI; it is served on http://WEB_HOST:8000
 FREE_LOG_DIR = LOG_DIR / "free"  # free (ad-hoc) sessions: a subfolder, so scoring (LOG_DIR/*.json) never sees them
-# The web UI can only pick from these; it cannot add hosts. A target that is not also on
-# ALLOWED_HOSTS above is still blocked by the egress allowlist, exactly as in the CLI.
+SKILL_LOG_DIR = LOG_DIR / "skills"  # web UI runs with a chosen skill: a subfolder too, so they never mix into scoring
+LIBRARY_FILE = ROOT / "tasks" / "library.yaml"  # general pentest tasks with input fields (web UI)
+SKILLS_DIR = ROOT / "skills"  # every *.md file here can be chosen as a skill in the web UI
+# Default targets (no project selected). These must also be on ALLOWED_HOSTS above, as in the CLI.
+# Projects made in the web UI bring their own target list (src/web/projects.py).
 try:
 	WEB_TARGETS
 except NameError:
@@ -196,6 +199,10 @@ except NameError:
 		"dvwa": {"label": "DVWA", "auth_mode": "dvwa", "host": TARGET_HOST, "port": TARGET_PORT, "https": TARGET_HTTPS},
 		"juice-shop": {"label": "OWASP Juice Shop", "auth_mode": "none", "host": "127.0.0.1", "port": 3000, "https": False},
 	}
+try:
+	WEB_PROJECTS_FILE
+except NameError:
+	WEB_PROJECTS_FILE = ROOT / "projects.json"  # target lists made in the web UI (gitignored: client addresses)
 try:
 	WEB_MODELS
 except NameError:
